@@ -3,10 +3,11 @@ import {
   Save, Trash2, Plus, Move, ZoomIn, ZoomOut, Layers, Maximize2,
   Settings, Edit, Edit3, Play, HelpCircle, Activity, Check, AlertTriangle,
   Map, Eye, EyeOff, Clipboard, RefreshCw, ChevronRight, ChevronLeft, CheckCircle2,
-  Image as ImageIcon, Upload, RotateCcw, X, Link, Search, RotateCw, Lock, Zap, ArrowLeftRight, Tag, Gauge, FolderOpen, MousePointer
+  Image as ImageIcon, Upload, RotateCcw, X, Link, Search, RotateCw, Lock, Zap, ArrowLeftRight, Tag, Gauge, FolderOpen, MousePointer, Usb
 } from 'lucide-react';
 import SelectorTipoLinea from './SelectorTipoLinea';
 import BandejaPinesFPC from './BandejaPinesFPC';
+import BoardviewRatsnest from './BoardviewRatsnest';
 import {
   normalizarNetName,
   esRedPropagable,
@@ -339,8 +340,12 @@ export default function VisorMapeoPCB({
   nombreModelo = '',                 // nombre del modelo activo (ej: Samsung Galaxy S22)
   modeloId = null,                   // ID único del modelo (para evitar saltos de selección al escribir)
   puedeEditar = true,                // control de permisos RBAC (solo super_admin y editor pueden alterar mapa)
+  modoInicial = 'vista',             // 'vista' | 'diagnostico' | 'mapeo'
   fpcs = [],                         // Lista de conectores FPC del modelo activo
-  fpcBateria = null                  // Conector FPC Batería del modelo activo
+  fpcBateria = null,                 // Conector FPC Batería del modelo activo
+  usbConectado = false,              // estado WebHID del multímetro UNI-T UT61E+
+  onConectarUsb = null,              // callback conectarMultimetroUSB()
+  onDesconectarUsb = null            // callback desconectarMultimetroUSB()
 }) {
   // --- Organización de Placa: Cara A (Superior) / Cara B (Inferior) & Sectores Mapeados ---
   const [caraPlaca, setCaraPlaca] = useState('A'); // 'A' | 'B'
@@ -352,6 +357,63 @@ export default function VisorMapeoPCB({
   const [sectorModalOrigen, setSectorModalOrigen] = useState(null);
   const [sectorDestinoInput, setSectorDestinoInput] = useState('');
   const [nuevoSectorInput, setNuevoSectorInput] = useState('');
+
+  // --- Modo de Operación: Solo Ver ('vista') | Diagnóstico ('diagnostico') | Estudio ('mapeo') ---
+  const resolverModoSeguro = useCallback((modoProp, editable) => {
+    if (modoProp === 'mapeo' && !editable) return 'vista';
+    if (modoProp === 'vista' || modoProp === 'diagnostico' || modoProp === 'mapeo') return modoProp;
+    return editable ? 'mapeo' : 'vista';
+  }, []);
+
+  const [modoOperacion, setModoOperacion] = useState(() => resolverModoSeguro(modoInicial, puedeEditar));
+  const esModoVista = modoOperacion === 'vista';
+  const esModoDiagnostico = modoOperacion === 'diagnostico';
+  const puedeEditarMapa = puedeEditar && modoOperacion === 'mapeo';
+
+  const cambiarModoOperacion = useCallback((nuevoModo) => {
+    const modoSeguro = resolverModoSeguro(nuevoModo, puedeEditar);
+    setModoOperacion(modoSeguro);
+    setAvisoHudInline(null);
+    if (modoSeguro === 'vista') {
+      setSidebarAbierto(false);
+      setDrawerFpcAbierto(false);
+      setModoMedicionGuiada(false);
+      setPinFpcActivoParaVincular(null);
+      setTool('select');
+      setDrawingStep(0);
+      setMatrizActiva(false);
+      setPopoverCapasAbierto(false);
+      setPopoverMatrizAbierto(false);
+    } else if (modoSeguro === 'diagnostico') {
+      setSidebarAbierto(true);
+      setDrawerFpcAbierto(false);
+      setPinFpcActivoParaVincular(null);
+      setTool('select');
+      setDrawingStep(0);
+      setMatrizActiva(false);
+      setPopoverMatrizAbierto(false);
+    } else if (modoSeguro === 'mapeo') {
+      setSidebarAbierto(true);
+    }
+  }, [puedeEditar, resolverModoSeguro]);
+
+  useEffect(() => {
+    if (!puedeEditar && modoOperacion === 'mapeo') {
+      cambiarModoOperacion('vista');
+    }
+  }, [puedeEditar, modoOperacion, cambiarModoOperacion]);
+
+  useEffect(() => {
+    cambiarModoOperacion(modoInicial);
+  }, [modoInicial, cambiarModoOperacion]);
+
+  // --- Hilos Visuales estilo Borneo (Ratsnest 0-bytes), Dibujo Continuo y Peine FPC ---
+  const [modoHilos, setModoHilos] = useState('activo'); // 'activo' | 'todos' | 'off'
+  const [dibujoContinuo, setDibujoContinuo] = useState(true);
+  const [peineFpcPines, setPeineFpcPines] = useState(20);
+  const [peineFpcFilas, setPeineFpcFilas] = useState(2);
+  const [popoverCapasAbierto, setPopoverCapasAbierto] = useState(false);
+  const [popoverMatrizAbierto, setPopoverMatrizAbierto] = useState(false);
 
   // --- Estados para Propagación de Redes y Medición Manual ---
   const [propagarRedSano, setPropagarRedSano] = useState(true);
@@ -725,11 +787,148 @@ export default function VisorMapeoPCB({
     };
   }, [selectedCompId, deshacer, rehacer]);
 
-  // Auto-persistencia de componentes e imágenes hacia el modelo
+  // Clave de respaldo local para mediciones de diagnóstico (placa bajo prueba) sin ensuciar Firestore
+  const storageDiagKey = useMemo(() => {
+    const idBase = String(modeloId || nombreModelo || 'default').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const secBase = String(sectorPlaca || 'Placa_Completa').replace(/[^a-zA-Z0-9_-]/g, '_');
+    return `boardview_diag_${idBase}_${secBase}`;
+  }, [modeloId, nombreModelo, sectorPlaca]);
+
+  // Restaurar mediciones de diagnóstico locales al entrar en Modo Diagnóstico o cambiar sector
+  const diagHidratadoKeyRef = useRef(null);
+  useEffect(() => {
+    if (typeof window === 'undefined' || modoOperacion !== 'diagnostico') return;
+    if (diagHidratadoKeyRef.current === storageDiagKey) return;
+    diagHidratadoKeyRef.current = storageDiagKey;
+    try {
+      const saved = localStorage.getItem(storageDiagKey);
+      if (!saved) return;
+      const parsed = JSON.parse(saved);
+      if (!parsed || !parsed.valores) return;
+      setComponentes(prev => prev.map(comp => {
+        if (!comp || !Array.isArray(comp.pads)) return comp;
+        let cambiado = false;
+        const nuevosPads = comp.pads.map(p => {
+          const vGuard = parsed.valores[`${comp.id}__${p.id}`];
+          if (!vGuard) return p;
+          cambiado = true;
+          return {
+            ...p,
+            ...(vGuard.valorActualDiodo ? { valorActualDiodo: vGuard.valorActualDiodo } : {}),
+            ...(vGuard.valorActualVoltio ? { valorActualVoltio: vGuard.valorActualVoltio } : {}),
+            ...(vGuard.valorActualUa ? { valorActualUa: vGuard.valorActualUa } : {}),
+            ...(vGuard.valorActualOhmio ? { valorActualOhmio: vGuard.valorActualOhmio } : {})
+          };
+        });
+        return cambiado ? { ...comp, pads: nuevosPads } : comp;
+      }));
+    } catch (e) {}
+  }, [modoOperacion, storageDiagKey]);
+
+  // Guardar mediciones de diagnóstico en localStorage (0 escrituras en Firestore)
+  useEffect(() => {
+    if (typeof window === 'undefined' || modoOperacion !== 'diagnostico') return;
+    const t = setTimeout(() => {
+      try {
+        const mapa = {};
+        let count = 0;
+        componentes.forEach(comp => {
+          if (!comp || !Array.isArray(comp.pads)) return;
+          comp.pads.forEach(p => {
+            if (!p || p.tipo === 'GND' || p.netName === 'GND') return;
+            const entry = {};
+            if (p.valorActualDiodo && p.valorActualDiodo !== '---') entry.valorActualDiodo = p.valorActualDiodo;
+            if (p.valorActualVoltio && p.valorActualVoltio !== '---') entry.valorActualVoltio = p.valorActualVoltio;
+            if (p.valorActualUa && p.valorActualUa !== '---') entry.valorActualUa = p.valorActualUa;
+            if (p.valorActualOhmio && p.valorActualOhmio !== '---') entry.valorActualOhmio = p.valorActualOhmio;
+            if (Object.keys(entry).length > 0) {
+              mapa[`${comp.id}__${p.id}`] = entry;
+              count++;
+            }
+          });
+        });
+        if (count > 0) {
+          localStorage.setItem(storageDiagKey, JSON.stringify({ valores: mapa, timestamp: Date.now() }));
+        } else {
+          localStorage.removeItem(storageDiagKey);
+        }
+      } catch (e) {}
+    }, 350);
+    return () => clearTimeout(t);
+  }, [componentes, modoOperacion, storageDiagKey]);
+
+  // Limpiar todas las mediciones de prueba (valorActual*) del sector actual
+  const limpiarMedicionesPrueba = useCallback(() => {
+    guardarSnapshotHistorial();
+    setComponentes(prev => prev.map(comp => {
+      if (!comp || !Array.isArray(comp.pads)) return comp;
+      return {
+        ...comp,
+        pads: comp.pads.map(p => {
+          const esGnd = p.tipo === 'GND' || (typeof p.netName === 'string' && p.netName.trim().toUpperCase() === 'GND');
+          return {
+            ...p,
+            valorActualDiodo: esGnd ? '0.000' : '---',
+            valorActualVoltio: esGnd ? '0.000' : '---',
+            valorActualUa: esGnd ? '0' : '---',
+            valorActualOhmio: esGnd ? '0' : '---'
+          };
+        })
+      };
+    }));
+    try {
+      if (typeof window !== 'undefined') localStorage.removeItem(storageDiagKey);
+    } catch (e) {}
+    setAvisoHudInline({
+      tipo: 'exito',
+      texto: '🧹 Mediciones de prueba limpiadas. Listo para una nueva placa.'
+    });
+  }, [guardarSnapshotHistorial, storageDiagKey]);
+
+  // Promover mediciones tomadas en prueba a Valor Sano (Plantilla Placa Buena) en la escala activa
+  const promoverMedicionesAPlacaBuena = useCallback(() => {
+    if (!puedeEditar) return;
+    const propS = getPropSano(activeScale);
+    const propA = getPropActual(activeScale);
+    let transferidos = 0;
+
+    guardarSnapshotHistorial();
+    setComponentes(prev => prev.map(comp => {
+      if (!comp || !Array.isArray(comp.pads)) return comp;
+      return {
+        ...comp,
+        pads: comp.pads.map(p => {
+          const esGnd = p.tipo === 'GND' || (typeof p.netName === 'string' && p.netName.trim().toUpperCase() === 'GND');
+          const vAct = p[propA];
+          if (!esGnd && vAct && vAct !== '---') {
+            transferidos++;
+            return {
+              ...p,
+              [propS]: vAct,
+              [propA]: '---'
+            };
+          }
+          return p;
+        })
+      };
+    }));
+    try {
+      if (typeof window !== 'undefined') localStorage.removeItem(storageDiagKey);
+    } catch (e) {}
+    setModoOperacion('mapeo');
+    setAvisoHudInline({
+      tipo: 'exito',
+      texto: transferidos > 0
+        ? `✅ ${transferidos} valores promovidos a Placa Buena (${activeScale.toUpperCase()}). Recuerda pulsar "Guardar Boardview".`
+        : `ℹ️ No había mediciones actuales en ${activeScale.toUpperCase()} para transferir.`
+    });
+  }, [puedeEditar, activeScale, guardarSnapshotHistorial, storageDiagKey]);
+
+  // Auto-persistencia de componentes e imágenes hacia el modelo (solo en Modo Mapeo / Placa Buena)
   const onCambiosRef = useRef(onCambios);
   useEffect(() => { onCambiosRef.current = onCambios; }, [onCambios]);
   useEffect(() => {
-    if (!onCambiosRef.current) return;
+    if (!onCambiosRef.current || modoOperacion !== 'mapeo') return;
     const t = setTimeout(() => {
       const sectoresActualizados = {
         ...sectores,
@@ -751,7 +950,7 @@ export default function VisorMapeoPCB({
       });
     }, 400);
     return () => clearTimeout(t);
-  }, [componentes, imgPlacaCaraAUrl, imgPlacaCaraBUrl, imgEsquemaUrl, sectorPlaca, sectores]);
+  }, [componentes, imgPlacaCaraAUrl, imgPlacaCaraBUrl, imgEsquemaUrl, sectorPlaca, sectores, modoOperacion]);
 
   // Sonido Beep Sintetizado de Confirmación (Web Audio API)
   const playBeep = useCallback(() => {
@@ -1271,7 +1470,7 @@ export default function VisorMapeoPCB({
     }
     setSelectedCompId(comp.id);
     setSelectedPadId('1');
-    setSidebarAbierto(true);
+    if (!esModoVista) setSidebarAbierto(true);
     setMostrarResultadosBusqueda(false);
     setBusqueda('');
 
@@ -1431,7 +1630,7 @@ export default function VisorMapeoPCB({
     if (e.target.closest('.interactive-handle')) return;
     const coords = getCanvasCoords(e);
 
-    if (tool === 'pan' || e.button === 1 || e.button === 2) {
+    if (tool === 'pan' || e.button === 1 || e.button === 2 || (esModoVista && e.button === 0)) {
       e.preventDefault();
       setIsPanning(true);
       setPanStart({ x: e.clientX - posicionRef.current.x, y: e.clientY - posicionRef.current.y });
@@ -1631,6 +1830,9 @@ export default function VisorMapeoPCB({
         } else if (tipoDrawing === 'Pin_FPC') {
           finalW = 12;
           finalH = 24;
+        } else if (tipoDrawing === 'Peine_FPC') {
+          finalW = 180;
+          finalH = 44;
         } else {
           finalW = 20;
           finalH = 30;
@@ -1638,6 +1840,12 @@ export default function VisorMapeoPCB({
       }
 
       const padFinal = { ...pad1Temp, w: finalW, h: finalH };
+
+      // Generador rápido de Peine FPC (1 o 2 filas auto-numeradas)
+      if (tipoDrawing === 'Peine_FPC') {
+        confirmPeineFpcCreation(padFinal);
+        return;
+      }
 
       // Si es un PIN INDIVIDUAL (Pin FPC o Test Point), se crea de inmediato en 1 solo paso:
       if (tipoDrawing === 'Pin_FPC' || tipoDrawing === 'TestPoint') {
@@ -1664,6 +1872,112 @@ export default function VisorMapeoPCB({
         setMatrixClonesPreview([]);
       }
     }
+  };
+
+  // Generador Rápido de Peine FPC (1 o 2 filas de pines auto-numerados en bloque)
+  const confirmPeineFpcCreation = (rectTemp) => {
+    if (!rectTemp) return;
+    const totalPines = Math.max(2, Math.min(80, parseInt(peineFpcPines) || 20));
+    const filas = peineFpcFilas === 1 ? 1 : 2;
+    const numFpc = componentes.filter(c => c.tipo === 'Pin_FPC').length + 1;
+    const nombreSugerido = `J${numFpc}`;
+
+    const esHorizontal = rectTemp.w >= rectTemp.h;
+    const pinesPorFila = Math.ceil(totalPines / filas);
+    const pads = [];
+
+    if (esHorizontal) {
+      const pasoX = rectTemp.w / pinesPorFila;
+      const padW = Math.max(4, Math.round(pasoX * 0.62));
+      const padH = filas === 2 ? Math.max(6, Math.round(rectTemp.h * 0.34)) : Math.max(6, Math.round(rectTemp.h * 0.72));
+      const offsetX = Math.max(1, (pasoX - padW) / 2);
+
+      for (let i = 0; i < totalPines; i++) {
+        const fila = filas === 2 ? (i < pinesPorFila ? 0 : 1) : 0;
+        const col = fila === 0 ? i : (i - pinesPorFila);
+        const xRel = Math.round(col * pasoX + offsetX);
+        const yRel = filas === 2
+          ? (fila === 0 ? 2 : Math.round(rectTemp.h - padH - 2))
+          : Math.round((rectTemp.h - padH) / 2);
+
+        pads.push({
+          id: String(i + 1),
+          netName: `${nombreSugerido}_P${i + 1}`,
+          tipo: 'DATA',
+          forma: 'rect',
+          x_rel: xRel,
+          y_rel: yRel,
+          w: padW,
+          h: padH,
+          valorSanoDiodo: '---',
+          valorSanoVoltio: '---',
+          valorSanoUa: '---',
+          valorSanoOhmio: '---',
+          valorActualDiodo: '---',
+          valorActualVoltio: '---',
+          valorActualUa: '---',
+          valorActualOhmio: '---'
+        });
+      }
+    } else {
+      const pasoY = rectTemp.h / pinesPorFila;
+      const padH = Math.max(4, Math.round(pasoY * 0.62));
+      const padW = filas === 2 ? Math.max(6, Math.round(rectTemp.w * 0.34)) : Math.max(6, Math.round(rectTemp.w * 0.72));
+      const offsetY = Math.max(1, (pasoY - padH) / 2);
+
+      for (let i = 0; i < totalPines; i++) {
+        const fila = filas === 2 ? (i < pinesPorFila ? 0 : 1) : 0;
+        const row = fila === 0 ? i : (i - pinesPorFila);
+        const yRel = Math.round(row * pasoY + offsetY);
+        const xRel = filas === 2
+          ? (fila === 0 ? 2 : Math.round(rectTemp.w - padW - 2))
+          : Math.round((rectTemp.w - padW) / 2);
+
+        pads.push({
+          id: String(i + 1),
+          netName: `${nombreSugerido}_P${i + 1}`,
+          tipo: 'DATA',
+          forma: 'rect',
+          x_rel: xRel,
+          y_rel: yRel,
+          w: padW,
+          h: padH,
+          valorSanoDiodo: '---',
+          valorSanoVoltio: '---',
+          valorSanoUa: '---',
+          valorSanoOhmio: '---',
+          valorActualDiodo: '---',
+          valorActualVoltio: '---',
+          valorActualUa: '---',
+          valorActualOhmio: '---'
+        });
+      }
+    }
+
+    const nuevoComp = {
+      id: `fpc_peine_${Date.now()}`,
+      nombre: nombreSugerido,
+      tipo: 'Pin_FPC',
+      cara: caraPlaca,
+      x: Math.round(rectTemp.x),
+      y: Math.round(rectTemp.y),
+      w: Math.round(rectTemp.w),
+      h: Math.round(rectTemp.h),
+      pads
+    };
+
+    guardarSnapshotHistorial();
+    setComponentes(prev => [...prev, nuevoComp]);
+    setSelectedCompId(nuevoComp.id);
+    setSelectedPadId('1');
+    setPad1Temp(null);
+    setPad2Temp(null);
+    setDrawingStep(0);
+    setTool('select');
+    setAvisoHudInline({
+      tipo: 'exito',
+      texto: `🔌 Conector ${nombreSugerido} (${totalPines} pines) creado. Puedes vincularlo con la Bandeja FPC.`
+    });
   };
 
   // Creación de Pin Único / Test Point / Pin FPC (1 Solo Pad)
@@ -1713,7 +2027,9 @@ export default function VisorMapeoPCB({
     setPad1Temp(null);
     setPad2Temp(null);
     setDrawingStep(0);
-    setTool('select');
+    if (!dibujoContinuo) {
+      setTool('select');
+    }
   };
 
   // Creación de Componente SMD (2 o 3 pines)
@@ -1825,7 +2141,9 @@ export default function VisorMapeoPCB({
     setPad1Temp(null);
     setPad2Temp(null);
     setDrawingStep(0);
-    setTool('select');
+    if (!dibujoContinuo) {
+      setTool('select');
+    }
   };
 
   // Añadir un Pin extra a cualquier componente existente (Transistores, ICs o conectores)
@@ -2377,14 +2695,22 @@ export default function VisorMapeoPCB({
   };
 
   const borrarComponente = (id) => {
-    if (window.confirm('¿Seguro que deseas eliminar este componente SMD del Boardview?')) {
-      guardarSnapshotHistorial();
-      setComponentes(prev => prev.filter(c => c.id !== id));
-      if (selectedCompId === id) {
-        setSelectedCompId(null);
-        setSelectedPadId(null);
+    if (!puedeEditarMapa) return;
+    const compObj = componentes.find(c => c.id === id);
+    setAvisoHudInline({
+      tipo: 'alerta',
+      texto: `¿Eliminar componente "${compObj?.nombre || id}" del Boardview?`,
+      accionLabel: 'Sí, eliminar',
+      onAccion: () => {
+        guardarSnapshotHistorial();
+        setComponentes(prev => prev.filter(c => c.id !== id));
+        if (selectedCompId === id) {
+          setSelectedCompId(null);
+          setSelectedPadId(null);
+        }
+        setAvisoHudInline(null);
       }
-    }
+    });
   };
 
   const resultadosBusqueda = useMemo(() => {
@@ -2718,32 +3044,34 @@ export default function VisorMapeoPCB({
                 </optgroup>
               </select>
 
-              {/* Botón directo de Reasignar Sector */}
-              <button
-                type="button"
-                onClick={() => {
-                  setSectorModalOrigen(sectorPlaca);
-                  setSectorDestinoInput(sectorPlaca === 'Placa Completa' ? 'Backlight / Pantalla LCD' : '');
-                  setModalReasignarSector(true);
-                }}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '3px',
-                  background: '#1f2937',
-                  border: '1px solid #3b82f6',
-                  color: '#60a5fa',
-                  padding: '3px 7px',
-                  borderRadius: '5px',
-                  fontSize: '0.7rem',
-                  fontWeight: 'bold',
-                  cursor: 'pointer',
-                  transition: 'all 0.15s'
-                }}
-                title="Reasignar o renombrar este sector (mover fotos y componentes a otro sector sin perderlos)"
-              >
-                <Edit3 size={12} /> Reasignar
-              </button>
+              {/* Botón directo de Reasignar Sector (solo en Modo Estudio) */}
+              {puedeEditarMapa && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSectorModalOrigen(sectorPlaca);
+                    setSectorDestinoInput(sectorPlaca === 'Placa Completa' ? 'Backlight / Pantalla LCD' : '');
+                    setModalReasignarSector(true);
+                  }}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '3px',
+                    background: '#1f2937',
+                    border: '1px solid #3b82f6',
+                    color: '#60a5fa',
+                    padding: '3px 7px',
+                    borderRadius: '5px',
+                    fontSize: '0.7rem',
+                    fontWeight: 'bold',
+                    cursor: 'pointer',
+                    transition: 'all 0.15s'
+                  }}
+                  title="Reasignar o renombrar este sector (mover fotos y componentes a otro sector sin perderlos)"
+                >
+                  <Edit3 size={12} /> Reasignar
+                </button>
+              )}
             </div>
 
             {/* Selector de Cara integrado al sector activo */}
@@ -2858,7 +3186,101 @@ export default function VisorMapeoPCB({
 
           <div style={styles.divider} />
 
-          {/* Selector de Herramientas */}
+          {/* Selector de Modo: Solo Ver | Diagnóstico | Estudio */}
+          <div style={{ display: 'flex', background: '#0b0f19', padding: '2px', borderRadius: '8px', border: '1px solid #374151' }}>
+            <button
+              type="button"
+              onClick={() => cambiarModoOperacion('vista')}
+              style={{
+                padding: '4px 9px',
+                borderRadius: '6px',
+                border: 'none',
+                background: esModoVista ? 'linear-gradient(135deg, #0891b2, #06b6d4)' : 'transparent',
+                color: esModoVista ? '#04121d' : '#9ca3af',
+                fontWeight: 'bold',
+                fontSize: '0.7rem',
+                cursor: 'pointer'
+              }}
+              title="Vista Limpia: placa al 100% sin menús ni formularios de edición"
+            >
+              👁️ Solo Ver
+            </button>
+            <button
+              type="button"
+              onClick={() => cambiarModoOperacion('diagnostico')}
+              style={{
+                padding: '4px 9px',
+                borderRadius: '6px',
+                border: 'none',
+                background: esModoDiagnostico ? 'linear-gradient(135deg, #0284c7, #38bdf8)' : 'transparent',
+                color: esModoDiagnostico ? '#04121d' : '#9ca3af',
+                fontWeight: 'bold',
+                fontSize: '0.7rem',
+                cursor: 'pointer'
+              }}
+              title="Modo Diagnóstico: protege la plantilla Golden y mide con multímetro USB / teclado"
+            >
+              🩺 Diagnóstico
+            </button>
+            {puedeEditar && (
+              <button
+                type="button"
+                onClick={() => cambiarModoOperacion('mapeo')}
+                style={{
+                  padding: '4px 9px',
+                  borderRadius: '6px',
+                  border: 'none',
+                  background: puedeEditarMapa ? 'linear-gradient(135deg, #059669, #10b981)' : 'transparent',
+                  color: puedeEditarMapa ? '#ffffff' : '#9ca3af',
+                  fontWeight: 'bold',
+                  fontSize: '0.7rem',
+                  cursor: 'pointer'
+                }}
+                title="Estudio de Edición: dibuja SMD, Peine FPC, sube fotos y guarda en la nube"
+              >
+                🛠️ Estudio
+              </button>
+            )}
+          </div>
+
+          {/* Controles compactos exclusivos para Modo Solo Ver (sin 2da barra) */}
+          {esModoVista && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+              <button
+                type="button"
+                onClick={() => setModoHilos(prev => prev === 'activo' ? 'todos' : (prev === 'todos' ? 'off' : 'activo'))}
+                style={{
+                  ...styles.imgBtn,
+                  backgroundColor: modoHilos === 'off' ? '#111827' : (modoHilos === 'todos' ? 'rgba(16, 185, 129, 0.2)' : 'rgba(6, 182, 212, 0.18)'),
+                  borderColor: modoHilos === 'off' ? '#374151' : (modoHilos === 'todos' ? '#10b981' : '#06b6d4'),
+                  color: modoHilos === 'off' ? '#9ca3af' : (modoHilos === 'todos' ? '#34d399' : '#22d3ee'),
+                  fontWeight: 'bold'
+                }}
+                title="Alternar Hilos Borneo (Red Activa / Todas / Off)"
+              >
+                🔗 Hilos: {modoHilos === 'activo' ? 'Activa' : (modoHilos === 'todos' ? 'Todas' : 'Off')}
+              </button>
+              {Boolean(imgEsquemaUrl) && (
+                <button
+                  type="button"
+                  onClick={() => setCapaActiva(prev => prev === 'placa' ? 'esquema' : 'placa')}
+                  style={{
+                    ...styles.imgBtn,
+                    backgroundColor: capaActiva === 'esquema' ? 'rgba(139, 92, 246, 0.25)' : '#1f2937',
+                    borderColor: capaActiva === 'esquema' ? '#8b5cf6' : '#374151',
+                    color: capaActiva === 'esquema' ? '#c4b5fd' : '#e5e7eb',
+                    fontWeight: 'bold'
+                  }}
+                  title="Alternar entre Foto de Placa y Diagrama Esquemático"
+                >
+                  {capaActiva === 'placa' ? '🗺️ Ver Esquema' : '📸 Ver Placa'}
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Selector de Herramientas (Oculto en Modo Solo Ver) */}
+          {!esModoVista && (
           <div style={{ display: 'flex', alignItems: 'center', gap: '3px', background: '#111827', padding: '3px 4px', borderRadius: '8px', border: '1px solid #374151' }}>
             <button
               onClick={() => { setTool('select'); setDrawingStep(0); }}
@@ -2871,11 +3293,11 @@ export default function VisorMapeoPCB({
                 color: tool === 'select' ? '#ffffff' : '#9ca3af',
                 boxShadow: tool === 'select' ? '0 0 8px rgba(37,99,235,0.6)' : 'none'
               }}
-              title="Puntero de selección (Haz clic para seleccionar y arrastrar componentes o pins)"
+              title="Puntero de selección (Haz clic para seleccionar componentes o pins)"
             >
               <MousePointer size={13} /> Puntero
             </button>
-            {puedeEditar && (
+            {puedeEditarMapa && (
               <button
                 onClick={() => {
                   if (tool === 'drawSMD') {
@@ -2955,25 +3377,21 @@ export default function VisorMapeoPCB({
               <RotateCw size={13} /> <span style={{ fontSize: '0.66rem' }}>Ctrl+Y</span>
             </button>
           </div>
-
-          {!puedeEditar && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: '5px', padding: '3px 8px', borderRadius: '6px', backgroundColor: 'rgba(6, 182, 212, 0.12)', border: '1px solid rgba(6, 182, 212, 0.3)', color: '#38bdf8', fontSize: '0.72rem', fontWeight: 700 }}>
-              <Zap size={12} /> MODO TÉCNICO (CONSULTA)
-            </div>
           )}
 
-          {tool === 'drawSMD' && (
+          {tool === 'drawSMD' && puedeEditarMapa && (
             <div style={{ display: 'flex', alignItems: 'center', gap: '5px', animation: 'fadeIn 0.3s', background: '#0f172a', padding: '3px 8px', borderRadius: '8px', border: '1px solid #f59e0b', flexWrap: 'wrap' }}>
               <span style={{ fontSize: '0.7rem', color: '#fbbf24', fontWeight: 'bold' }}>Dibujar:</span>
               <div style={{ display: 'flex', gap: '3px', flexWrap: 'wrap' }}>
                 {[
-                  { id: 'Capacitor', label: '⚡ Capacitor (C)', desc: '2 Pines - Filtro Pad 2 GND', color: '#38bdf8' },
+                  { id: 'Capacitor', label: '⚡ Cap (C)', desc: '2 Pines - Filtro Pad 2 GND', color: '#38bdf8' },
                   { id: 'Bobina', label: '🌀 Bobina (L)', desc: '2 Pines - Serie (Sin GND)', color: '#10b981' },
                   { id: 'Diodo', label: '🔺 Diodo (D)', desc: '2 Pines - Serie Ánodo/Cátodo', color: '#f59e0b' },
-                  { id: 'Resistencia', label: '🟣 Resistencia (R)', desc: '2 Pines - Serie (Sin GND)', color: '#c084fc' },
-                  { id: 'Pin_FPC', label: '📍 Pin FPC (J)', desc: '1 Solo Pin Rectangular (FPC/Conector)', color: '#06b6d4' },
-                  { id: 'TestPoint', label: '⭕ Test Point (TP)', desc: '1 Solo Pin Circular (Punto dorado)', color: '#eab308' },
-                  { id: 'Transistor', label: '🔲 Transistor (Q)', desc: '3 Pines (SOT-23 / 2E)', color: '#ec4899' }
+                  { id: 'Resistencia', label: '🟣 Res (R)', desc: '2 Pines - Serie (Sin GND)', color: '#c084fc' },
+                  { id: 'Pin_FPC', label: '📍 Pin FPC', desc: '1 Solo Pin Rectangular', color: '#06b6d4' },
+                  { id: 'Peine_FPC', label: '🔌 Peine FPC', desc: 'Genera conector completo (1 o 2 filas) arrastrando un rectángulo', color: '#2dd4bf' },
+                  { id: 'TestPoint', label: '⭕ TestPoint', desc: '1 Solo Pin Circular (Punto dorado)', color: '#eab308' },
+                  { id: 'Transistor', label: '🔲 Trans (Q)', desc: '3 Pines (SOT-23 / 2E)', color: '#ec4899' }
                 ].map(item => {
                   const isSel = tipoDrawing === item.id;
                   return (
@@ -3004,17 +3422,37 @@ export default function VisorMapeoPCB({
                   );
                 })}
               </div>
-              <span style={{
-                fontSize: '0.63rem',
-                padding: '2px 6px',
-                borderRadius: '4px',
-                fontWeight: 'bold',
-                backgroundColor: (tipoDrawing === 'Pin_FPC' || tipoDrawing === 'TestPoint') ? 'rgba(6, 182, 212, 0.2)' : (tipoDrawing === 'Transistor' ? 'rgba(236, 72, 153, 0.2)' : (tipoDrawing === 'Capacitor' ? 'rgba(107, 114, 128, 0.25)' : 'rgba(16, 185, 129, 0.2)')),
-                color: (tipoDrawing === 'Pin_FPC' || tipoDrawing === 'TestPoint') ? '#22d3ee' : (tipoDrawing === 'Transistor' ? '#f472b6' : (tipoDrawing === 'Capacitor' ? '#9ca3af' : '#34d399')),
-                border: (tipoDrawing === 'Pin_FPC' || tipoDrawing === 'TestPoint') ? '1px solid #0891b2' : (tipoDrawing === 'Transistor' ? '1px solid #db2777' : (tipoDrawing === 'Capacitor' ? '1px solid #4b5563' : '1px solid #059669'))
-              }}>
-                {(tipoDrawing === 'Pin_FPC' || tipoDrawing === 'TestPoint') ? '🎯 1 Solo Pin (1 Clic / Arrastre directo)' : (tipoDrawing === 'Transistor' ? '🔲 3 Pines (Base / Emisor / Colector)' : (tipoDrawing === 'Capacitor' ? '🛡️ Pin 2 a Masa GND' : '⚡ En Serie (Sin Masa GND)'))}
-              </span>
+              {tipoDrawing === 'Peine_FPC' && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: '4px', padding: '1px 6px', background: '#111827', borderRadius: '5px', border: '1px solid #0d9488' }}>
+                  <span style={{ fontSize: '0.65rem', color: '#2dd4bf', fontWeight: 'bold' }}>Pines:</span>
+                  <input
+                    type="number"
+                    min="2"
+                    max="80"
+                    value={peineFpcPines}
+                    onChange={(e) => setPeineFpcPines(Math.max(2, Math.min(80, parseInt(e.target.value) || 2)))}
+                    style={{ ...styles.numInput, width: '40px' }}
+                    title="Cantidad total de pines del conector FPC"
+                  />
+                  <select
+                    value={peineFpcFilas}
+                    onChange={(e) => setPeineFpcFilas(parseInt(e.target.value))}
+                    style={{ background: '#1f2937', color: '#e5e7eb', border: '1px solid #374151', borderRadius: '4px', fontSize: '0.66rem', padding: '2px 4px' }}
+                    title="Distribución en 1 o 2 filas"
+                  >
+                    <option value={2}>2 filas</option>
+                    <option value={1}>1 fila</option>
+                  </select>
+                </div>
+              )}
+              <label style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '0.66rem', color: dibujoContinuo ? '#fbbf24' : '#9ca3af', cursor: 'pointer', marginLeft: '4px' }} title="Mantener herramienta activa tras crear cada componente (sal con ESC)">
+                <input
+                  type="checkbox"
+                  checked={dibujoContinuo}
+                  onChange={(e) => setDibujoContinuo(e.target.checked)}
+                />
+                Ráfaga
+              </label>
             </div>
           )}
 
@@ -3056,37 +3494,41 @@ export default function VisorMapeoPCB({
 
           <div style={styles.divider} />
 
-          {/* Botón de AutoHold */}
-          <button
-            onClick={() => setAutoHoldActivo(!autoHoldActivo)}
-            style={{
-              ...styles.btn,
-              backgroundColor: autoHoldActivo ? 'rgba(16, 185, 129, 0.2)' : '#1f2937',
-              color: autoHoldActivo ? '#10b981' : '#9ca3af',
-              border: autoHoldActivo ? '1px solid #10b981' : '1px solid #374151',
-              boxShadow: autoHoldActivo ? '0 0 10px rgba(16,185,129,0.4)' : 'none'
-            }}
-            title="Captura automática de multímetro al estabilizar y auto-avance"
-          >
-            <Zap size={14} /> {autoHoldActivo ? 'HOLD ON' : 'HOLD'}
-          </button>
+          {/* Botones de AutoHold y Medición Guiada (ocultos en Modo Solo Ver) */}
+          {!esModoVista && (
+            <>
+              <button
+                onClick={() => setAutoHoldActivo(!autoHoldActivo)}
+                style={{
+                  ...styles.btn,
+                  backgroundColor: autoHoldActivo ? 'rgba(16, 185, 129, 0.2)' : '#1f2937',
+                  color: autoHoldActivo ? '#10b981' : '#9ca3af',
+                  border: autoHoldActivo ? '1px solid #10b981' : '1px solid #374151',
+                  boxShadow: autoHoldActivo ? '0 0 10px rgba(16,185,129,0.4)' : 'none'
+                }}
+                title="Captura automática de multímetro al estabilizar y auto-avance"
+              >
+                <Zap size={14} /> {autoHoldActivo ? 'HOLD ON' : 'HOLD'}
+              </button>
 
-          {/* Botón de Iniciar Flujo de Medición Guiada */}
-          <button
-            onClick={iniciarMedicionGuiada}
-            style={{
-              ...styles.btn,
-              backgroundColor: modoMedicionGuiada ? '#10b981' : '#3b82f6',
-              color: '#ffffff',
-              boxShadow: modoMedicionGuiada ? '0 0 10px rgba(16,185,129,0.5)' : 'none'
-            }}
-            title="Recorrer componentes en el orden creado para medir"
-          >
-            <Play size={13} /> {modoMedicionGuiada ? 'Medición Activa' : 'Medir en Orden'}
-          </button>
+              {/* Botón de Iniciar Flujo de Medición Guiada */}
+              <button
+                onClick={iniciarMedicionGuiada}
+                style={{
+                  ...styles.btn,
+                  backgroundColor: modoMedicionGuiada ? '#10b981' : '#3b82f6',
+                  color: '#ffffff',
+                  boxShadow: modoMedicionGuiada ? '0 0 10px rgba(16,185,129,0.5)' : 'none'
+                }}
+                title="Recorrer componentes en el orden creado para medir"
+              >
+                <Play size={13} /> {modoMedicionGuiada ? 'Medición Activa' : 'Medir en Orden'}
+              </button>
+            </>
+          )}
 
-          {/* Botón de Bandeja FPC */}
-          {conectoresFpc.length > 0 && (
+          {/* Botón de Bandeja FPC (solo en Modo Estudio) */}
+          {puedeEditarMapa && conectoresFpc.length > 0 && (
             <button
               onClick={() => {
                 const nuevoEstado = !drawerFpcAbierto;
@@ -3150,47 +3592,83 @@ export default function VisorMapeoPCB({
           </div>
         </div>
 
-        {/* Acciones de Guardado y Cierre */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-          {ultimaSincronizacion && (
-            <span style={{ fontSize: '0.7rem', color: '#10b981', display: 'flex', alignItems: 'center', gap: '4px' }}>
-              <Check size={12} /> Sincronizado
-            </span>
-          )}
-          {onGuardar && (
-            <button
-              onClick={() => {
-                const sectoresConsolidados = {
-                  ...sectores,
-                  [sectorPlaca]: {
-                    nombre: sectorPlaca,
-                    imagenCaraA: imgPlacaCaraAUrl === IMAGEN_PREDETERMINADA ? '' : imgPlacaCaraAUrl,
-                    imagenCaraB: imgPlacaCaraBUrl === IMAGEN_PREDETERMINADA ? '' : imgPlacaCaraBUrl,
-                    imagenEsquema: imgEsquemaUrl,
-                    componentes: componentes
-                  }
-                };
-                onGuardar({
-                  sectores: sectoresConsolidados,
-                  componentes,
-                  imagenPlacaCaraA: imgPlacaCaraAUrl,
-                  imagenPlacaCaraB: imgPlacaCaraBUrl,
-                  imagenEsquema: imgEsquemaUrl,
-                  sector: sectorPlaca
-                });
-              }}
-              disabled={guardando}
-              style={{
-                ...styles.btn,
-                backgroundColor: cambiosPendientes ? '#d97706' : '#10b981',
-                color: '#fff',
-                boxShadow: cambiosPendientes ? '0 0 10px rgba(217,119,6,0.3)' : 'none'
-              }}
-            >
-              <Save size={14} />
-              {guardando ? 'Guardando...' : 'Guardar Boardview'}
-            </button>
-          )}
+        {/* Acciones de Guardado (Modo Mapeo) o Acciones de Prueba (Modo Diagnóstico) y Cierre */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          {!esModoVista && (modoOperacion === 'diagnostico' ? (
+            <>
+              <button
+                type="button"
+                onClick={limpiarMedicionesPrueba}
+                style={{ ...styles.btn, backgroundColor: '#1f2937', color: '#f87171', border: '1px solid #374151', fontSize: '0.72rem' }}
+                title="Borrar todas las mediciones de prueba de esta placa para empezar otra"
+              >
+                🧹 Limpiar Pruebas
+              </button>
+              {puedeEditar && (
+                <button
+                  type="button"
+                  onClick={promoverMedicionesAPlacaBuena}
+                  style={{ ...styles.btn, backgroundColor: '#0284c7', color: '#fff', fontSize: '0.72rem' }}
+                  title={`Copiar las mediciones actuales de ${activeScale.toUpperCase()} como valores de Referencia (Placa Buena)`}
+                >
+                  ⬆ Pasar a Placa Buena
+                </button>
+              )}
+            </>
+          ) : (
+            <>
+              {ultimaSincronizacion && (
+                <span style={{ fontSize: '0.7rem', color: '#10b981', display: 'flex', alignItems: 'center', gap: '4px' }}>
+                  <Check size={12} /> Sincronizado
+                </span>
+              )}
+              {onGuardar && puedeEditarMapa && (
+                <button
+                  onClick={async () => {
+                    const sectoresConsolidados = {
+                      ...sectores,
+                      [sectorPlaca]: {
+                        nombre: sectorPlaca,
+                        imagenCaraA: imgPlacaCaraAUrl === IMAGEN_PREDETERMINADA ? '' : imgPlacaCaraAUrl,
+                        imagenCaraB: imgPlacaCaraBUrl === IMAGEN_PREDETERMINADA ? '' : imgPlacaCaraBUrl,
+                        imagenEsquema: imgEsquemaUrl,
+                        componentes: componentes
+                      }
+                    };
+                    const res = await onGuardar({
+                      sectores: sectoresConsolidados,
+                      componentes,
+                      imagenPlacaCaraA: imgPlacaCaraAUrl,
+                      imagenPlacaCaraB: imgPlacaCaraBUrl,
+                      imagenEsquema: imgEsquemaUrl,
+                      sector: sectorPlaca
+                    });
+                    if (res && res.ok) {
+                      setAvisoHudInline({
+                        tipo: 'exito',
+                        texto: `☁️ Boardview guardado (${res.sector} · A: ${res.compsA} | B: ${res.compsB})`
+                      });
+                    } else if (res && res.ok === false) {
+                      setAvisoHudInline({
+                        tipo: 'alerta',
+                        texto: `⚠️ Sin nube (${res.error}). Respaldado en este navegador.`
+                      });
+                    }
+                  }}
+                  disabled={guardando}
+                  style={{
+                    ...styles.btn,
+                    backgroundColor: cambiosPendientes ? '#d97706' : '#10b981',
+                    color: '#fff',
+                    boxShadow: cambiosPendientes ? '0 0 10px rgba(217,119,6,0.3)' : 'none'
+                  }}
+                >
+                  <Save size={14} />
+                  {guardando ? 'Guardando...' : 'Guardar Boardview'}
+                </button>
+              )}
+            </>
+          ))}
           {onCerrar && (
             <button
               onClick={onCerrar}
@@ -3203,10 +3681,12 @@ export default function VisorMapeoPCB({
         </div>
       </div>
 
-      {/* 2. BARRA DE CAPAS DE IMAGEN (PLACA / ESQUEMA) Y MATRIZ */}
-      <div style={styles.layerBar}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap' }}>
+      {/* 2. BARRA COMPACTA DE CAPAS, HILOS BORNEO Y MATRIZ (Oculta en Modo Solo Ver) */}
+      {!esModoVista && (
+      <div style={{ ...styles.layerBar, position: 'relative', zIndex: 40 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
 
+          {/* Selector rápido Foto / Esquema */}
           <div style={{ display: 'flex', background: '#111827', padding: '2px', borderRadius: '6px', border: '1px solid #374151' }}>
             <button
               onClick={() => setCapaActiva('placa')}
@@ -3220,249 +3700,239 @@ export default function VisorMapeoPCB({
               style={{ ...styles.capaBtn, ...(capaActiva === 'esquema' && styles.capaBtnActive) }}
               title={`Capa de Diagrama Esquemático del sector "${sectorPlaca}"`}
             >
-              🗺️ Capa Esquema
+              🗺️ Esquema
             </button>
           </div>
 
-          {capaActiva === 'placa' && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-              <label style={styles.checkboxLabel}>
-                <input
-                  type="checkbox"
-                  checked={showPlaca}
-                  onChange={(e) => setShowPlaca(e.target.checked)}
-                />
-                Ver Foto
-              </label>
+          {/* Popover Compacto de Capas / Fotos / Opacidad */}
+          <div style={{ position: 'relative' }}>
+            <button
+              type="button"
+              onClick={() => { setPopoverCapasAbierto(prev => !prev); setPopoverMatrizAbierto(false); }}
+              style={{
+                ...styles.imgBtn,
+                backgroundColor: popoverCapasAbierto ? '#1e3a8a' : '#1f2937',
+                borderColor: popoverCapasAbierto ? '#3b82f6' : '#374151',
+                color: popoverCapasAbierto ? '#93c5fd' : '#e5e7eb'
+              }}
+              title="Gestionar foto, esquema, opacidad y subida de imágenes"
+            >
+              <ImageIcon size={12} /> {comprimiendoImagen ? 'Subiendo...' : 'Capas / Fotos'} ▾
+            </button>
 
-              {showPlaca && (
-                <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                  <span style={{ fontSize: '0.65rem', color: '#9ca3af' }}>Opacidad:</span>
-                  <input
-                    type="range"
-                    min="0.1"
-                    max="1.0"
-                    step="0.05"
-                    value={placaOpacity}
-                    onChange={(e) => setPlacaOpacity(parseFloat(e.target.value))}
-                    style={{ width: '55px', accentColor: '#3b82f6' }}
-                  />
+            {popoverCapasAbierto && (
+              <div style={{
+                position: 'absolute',
+                top: 'calc(100% + 6px)',
+                left: 0,
+                zIndex: 200,
+                width: '320px',
+                backgroundColor: '#0f172a',
+                border: '1px solid #334155',
+                borderRadius: '10px',
+                padding: '12px',
+                boxShadow: '0 14px 35px rgba(0,0,0,0.75)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '10px'
+              }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid #1e293b', paddingBottom: '6px' }}>
+                  <strong style={{ fontSize: '0.75rem', color: '#38bdf8' }}>
+                    {capaActiva === 'placa' ? `📸 Foto Placa (Cara ${caraPlaca})` : '🗺️ Capa Esquemático'}
+                  </strong>
+                  <button type="button" onClick={() => setPopoverCapasAbierto(false)} style={{ background: 'none', border: 'none', color: '#9ca3af', cursor: 'pointer', padding: 0 }}>
+                    <X size={14} />
+                  </button>
                 </div>
-              )}
 
-              {puedeEditar && (
-                <>
-                  <button
-                    onClick={() => fileInputPlacaRef.current && fileInputPlacaRef.current.click()}
-                    disabled={comprimiendoImagen || eliminandoImagen}
-                    style={{ ...styles.imgBtn, opacity: (comprimiendoImagen || eliminandoImagen) ? 0.6 : 1 }}
-                    title={`Subir foto de Cara ${caraPlaca} para el sector "${sectorPlaca}" desde PC`}
-                  >
-                    <Upload size={12} /> {comprimiendoImagen ? 'Subiendo...' : 'Subir Foto'}
-                  </button>
-                  <button onClick={pedirUrlPlaca} style={styles.imgBtn} title={`Pegar URL directa de imagen para Cara ${caraPlaca} del sector "${sectorPlaca}"`}>
-                    <Link size={12} /> URL
-                  </button>
-                  <button
-                    onClick={() => {
-                      if (caraPlaca === 'A') setImgPlacaCaraAUrl(IMAGEN_PREDETERMINADA);
-                      else setImgPlacaCaraBUrl('');
-                    }}
-                    style={styles.imgBtn}
-                    title={`Restaurar imagen predeterminada de Cara ${caraPlaca} (${sectorPlaca})`}
-                  >
-                    <RotateCcw size={12} /> Predet.
-                  </button>
-                  {((caraPlaca === 'A' && imgPlacaCaraAUrl && imgPlacaCaraAUrl !== IMAGEN_PREDETERMINADA) || (caraPlaca === 'B' && Boolean(imgPlacaCaraBUrl))) && (
-                    <button
-                      onClick={eliminarFotoPlaca}
-                      disabled={eliminandoImagen || comprimiendoImagen}
-                      style={{
-                        ...styles.imgBtn,
-                        color: '#f87171',
-                        borderColor: 'rgba(239, 68, 68, 0.45)',
-                        backgroundColor: 'rgba(239, 68, 68, 0.12)'
-                      }}
-                      title={`Eliminar foto subida de Cara ${caraPlaca} (${sectorPlaca})`}
-                    >
-                      <Trash2 size={12} /> {eliminandoImagen ? 'Borrando...' : 'Eliminar'}
-                    </button>
-                  )}
-                  {activeImgPlacaUrl && activeImgPlacaUrl !== IMAGEN_PREDETERMINADA && (
-                    <span style={{
-                      fontSize: '0.67rem',
-                      padding: '2px 8px',
-                      borderRadius: '5px',
-                      background: 'rgba(56, 189, 248, 0.12)',
-                      color: '#38bdf8',
-                      border: '1px solid rgba(56, 189, 248, 0.3)',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '4px'
-                    }} title="Foto optimizada en WebP de alta definición (< 380 KB)">
-                      <span>{esUrlFirebaseStorage(activeImgPlacaUrl) ? '☁️ Storage' : '⚡ WebP'}</span>
-                      <span style={{ opacity: 0.5 }}>·</span>
-                      <span>{placaSize.w}x{placaSize.h}px</span>
-                    </span>
-                  )}
-                </>
-              )}
+                {capaActiva === 'placa' ? (
+                  <>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                      <label style={styles.checkboxLabel}>
+                        <input type="checkbox" checked={showPlaca} onChange={(e) => setShowPlaca(e.target.checked)} />
+                        Mostrar Foto
+                      </label>
+                      {showPlaca && (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                          <span style={{ fontSize: '0.65rem', color: '#9ca3af' }}>Opacidad:</span>
+                          <input type="range" min="0.1" max="1.0" step="0.05" value={placaOpacity} onChange={(e) => setPlacaOpacity(parseFloat(e.target.value))} style={{ width: '75px', accentColor: '#3b82f6' }} />
+                        </div>
+                      )}
+                    </div>
 
-              <input
-                ref={fileInputPlacaRef}
-                type="file"
-                accept="image/*"
-                style={{ display: 'none' }}
-                onChange={manejarArchivoImagenPlaca}
-              />
-            </div>
-          )}
+                    {puedeEditarMapa && (
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                        <button
+                          onClick={() => fileInputPlacaRef.current && fileInputPlacaRef.current.click()}
+                          disabled={comprimiendoImagen || eliminandoImagen}
+                          style={{ ...styles.imgBtn, opacity: (comprimiendoImagen || eliminandoImagen) ? 0.6 : 1 }}
+                        >
+                          <Upload size={12} /> {comprimiendoImagen ? 'Subiendo...' : 'Subir Foto'}
+                        </button>
+                        <button onClick={() => { setPopoverCapasAbierto(false); pedirUrlPlaca(); }} style={styles.imgBtn}>
+                          <Link size={12} /> URL
+                        </button>
+                        <button
+                          onClick={() => {
+                            if (caraPlaca === 'A') setImgPlacaCaraAUrl(IMAGEN_PREDETERMINADA);
+                            else setImgPlacaCaraBUrl('');
+                          }}
+                          style={styles.imgBtn}
+                        >
+                          <RotateCcw size={12} /> Predet.
+                        </button>
+                        {((caraPlaca === 'A' && imgPlacaCaraAUrl && imgPlacaCaraAUrl !== IMAGEN_PREDETERMINADA) || (caraPlaca === 'B' && Boolean(imgPlacaCaraBUrl))) && (
+                          <button
+                            onClick={eliminarFotoPlaca}
+                            disabled={eliminandoImagen || comprimiendoImagen}
+                            style={{ ...styles.imgBtn, color: '#f87171', borderColor: 'rgba(239,68,68,0.45)', backgroundColor: 'rgba(239,68,68,0.12)' }}
+                          >
+                            <Trash2 size={12} /> {eliminandoImagen ? 'Borrando...' : 'Eliminar'}
+                          </button>
+                        )}
+                      </div>
+                    )}
 
-          {capaActiva === 'esquema' && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-              <label style={styles.checkboxLabel}>
-                <input
-                  type="checkbox"
-                  checked={showEsquema}
-                  onChange={(e) => setShowEsquema(e.target.checked)}
-                />
-                Ver Esquema
-              </label>
+                    {activeImgPlacaUrl && activeImgPlacaUrl !== IMAGEN_PREDETERMINADA && (
+                      <div style={{ fontSize: '0.66rem', color: '#38bdf8', background: 'rgba(56,189,248,0.08)', padding: '4px 8px', borderRadius: '5px', border: '1px solid rgba(56,189,248,0.25)' }}>
+                        {esUrlFirebaseStorage(activeImgPlacaUrl) ? '☁️ Firebase Storage' : '⚡ WebP Optimizado'} · {placaSize.w}×{placaSize.h}px
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                      <label style={styles.checkboxLabel}>
+                        <input type="checkbox" checked={showEsquema} onChange={(e) => setShowEsquema(e.target.checked)} />
+                        Mostrar Esquema
+                      </label>
+                      {showEsquema && (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                          <span style={{ fontSize: '0.65rem', color: '#9ca3af' }}>Opacidad:</span>
+                          <input type="range" min="0.1" max="1.0" step="0.05" value={esquemaOpacity} onChange={(e) => setEsquemaOpacity(parseFloat(e.target.value))} style={{ width: '75px', accentColor: '#8b5cf6' }} />
+                        </div>
+                      )}
+                    </div>
 
-              {showEsquema && (
-                <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                  <span style={{ fontSize: '0.65rem', color: '#9ca3af' }}>Opacidad:</span>
-                  <input
-                    type="range"
-                    min="0.1"
-                    max="1.0"
-                    step="0.05"
-                    value={esquemaOpacity}
-                    onChange={(e) => setEsquemaOpacity(parseFloat(e.target.value))}
-                    style={{ width: '55px', accentColor: '#8b5cf6' }}
-                  />
-                </div>
-              )}
+                    {puedeEditarMapa && (
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                        <button
+                          onClick={() => fileInputEsquemaRef.current && fileInputEsquemaRef.current.click()}
+                          disabled={comprimiendoImagen || eliminandoImagen}
+                          style={{ ...styles.imgBtn, opacity: (comprimiendoImagen || eliminandoImagen) ? 0.6 : 1 }}
+                        >
+                          <Upload size={12} /> {comprimiendoImagen ? 'Subiendo...' : 'Subir Esquema'}
+                        </button>
+                        <button onClick={() => { setPopoverCapasAbierto(false); pedirUrlEsquema(); }} style={styles.imgBtn}>
+                          <Link size={12} /> URL
+                        </button>
+                        {Boolean(imgEsquemaUrl) && (
+                          <button
+                            onClick={eliminarFotoEsquema}
+                            disabled={eliminandoImagen || comprimiendoImagen}
+                            style={{ ...styles.imgBtn, color: '#f87171', borderColor: 'rgba(239,68,68,0.45)', backgroundColor: 'rgba(239,68,68,0.12)' }}
+                          >
+                            <Trash2 size={12} /> {eliminandoImagen ? 'Borrando...' : 'Eliminar'}
+                          </button>
+                        )}
+                      </div>
+                    )}
 
-              {puedeEditar && (
-                <>
-                  <button
-                    onClick={() => fileInputEsquemaRef.current && fileInputEsquemaRef.current.click()}
-                    disabled={comprimiendoImagen || eliminandoImagen}
-                    style={{ ...styles.imgBtn, opacity: (comprimiendoImagen || eliminandoImagen) ? 0.6 : 1 }}
-                    title="Subir esquema desde PC"
-                  >
-                    <Upload size={12} /> {comprimiendoImagen ? 'Subiendo...' : 'Subir'}
-                  </button>
-                  <button onClick={pedirUrlEsquema} style={styles.imgBtn} title="Pegar URL de esquema (PostImages / Directa)">
-                    <Link size={12} /> URL
-                  </button>
-                  {Boolean(imgEsquemaUrl) && (
-                    <button
-                      onClick={eliminarFotoEsquema}
-                      disabled={eliminandoImagen || comprimiendoImagen}
-                      style={{
-                        ...styles.imgBtn,
-                        color: '#f87171',
-                        borderColor: 'rgba(239, 68, 68, 0.45)',
-                        backgroundColor: 'rgba(239, 68, 68, 0.12)'
-                      }}
-                      title="Eliminar plano esquemático subido"
-                    >
-                      <Trash2 size={12} /> {eliminandoImagen ? 'Borrando...' : 'Eliminar'}
-                    </button>
-                  )}
-                  {Boolean(imgEsquemaUrl) && (
-                    <span style={{
-                      fontSize: '0.67rem',
-                      padding: '2px 8px',
-                      borderRadius: '5px',
-                      background: 'rgba(168, 85, 247, 0.12)',
-                      color: '#c084fc',
-                      border: '1px solid rgba(168, 85, 247, 0.3)',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '4px'
-                    }} title="Esquema optimizado en WebP de alta definición (< 380 KB)">
-                      <span>{esUrlFirebaseStorage(imgEsquemaUrl) ? '☁️ Storage' : '⚡ WebP'}</span>
-                      <span style={{ opacity: 0.5 }}>·</span>
-                      <span>{esquemaSize.w}x{esquemaSize.h}px</span>
-                    </span>
-                  )}
-                </>
-              )}
+                    {Boolean(imgEsquemaUrl) && (
+                      <div style={{ fontSize: '0.66rem', color: '#c084fc', background: 'rgba(168,85,247,0.08)', padding: '4px 8px', borderRadius: '5px', border: '1px solid rgba(168,85,247,0.25)' }}>
+                        {esUrlFirebaseStorage(imgEsquemaUrl) ? '☁️ Firebase Storage' : '⚡ WebP Optimizado'} · {esquemaSize.w}×{esquemaSize.h}px
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
 
-              <input
-                ref={fileInputEsquemaRef}
-                type="file"
-                accept="image/*"
-                style={{ display: 'none' }}
-                onChange={manejarArchivoImagenEsquema}
-              />
-            </div>
-          )}
+            <input ref={fileInputPlacaRef} type="file" accept="image/*" style={{ display: 'none' }} onChange={manejarArchivoImagenPlaca} />
+            <input ref={fileInputEsquemaRef} type="file" accept="image/*" style={{ display: 'none' }} onChange={manejarArchivoImagenEsquema} />
+          </div>
 
           <div style={styles.divider} />
 
+          {/* Toggle de Hilos Visuales estilo Borneo (Ratsnest 0-bytes) */}
+          <button
+            type="button"
+            onClick={() => setModoHilos(prev => prev === 'activo' ? 'todos' : (prev === 'todos' ? 'off' : 'activo'))}
+            style={{
+              ...styles.imgBtn,
+              backgroundColor: modoHilos === 'off' ? '#111827' : (modoHilos === 'todos' ? 'rgba(16, 185, 129, 0.2)' : 'rgba(6, 182, 212, 0.18)'),
+              borderColor: modoHilos === 'off' ? '#374151' : (modoHilos === 'todos' ? '#10b981' : '#06b6d4'),
+              color: modoHilos === 'off' ? '#9ca3af' : (modoHilos === 'todos' ? '#34d399' : '#22d3ee'),
+              fontWeight: 'bold'
+            }}
+            title="Hilos visuales estilo Borneo: alterna entre Red Activa, Todas las Redes o Desactivado (0 bytes extra en Firestore)"
+          >
+            🔗 Hilos: {modoHilos === 'activo' ? 'Red Activa' : (modoHilos === 'todos' ? 'Todas' : 'Off')}
+          </button>
+
           {/* Filtros de Capas Vectoriales */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <label style={styles.checkboxLabel} title="Contornos perimetrales de componentes SMD (desactivado por defecto)">
-              <input
-                type="checkbox"
-                checked={showHitbox}
-                onChange={(e) => setShowHitbox(e.target.checked)}
-              />
-              Bordes SMD
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <label style={styles.checkboxLabel} title="Contornos perimetrales de componentes SMD">
+              <input type="checkbox" checked={showHitbox} onChange={(e) => setShowHitbox(e.target.checked)} />
+              Bordes
             </label>
             <label style={styles.checkboxLabel}>
-              <input
-                type="checkbox"
-                checked={showComponentNames}
-                onChange={(e) => setShowComponentNames(e.target.checked)}
-              />
+              <input type="checkbox" checked={showComponentNames} onChange={(e) => setShowComponentNames(e.target.checked)} />
               Nombres
             </label>
           </div>
 
-          <div style={styles.divider} />
-
-          {/* Panel Matriz */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-            <label style={styles.checkboxLabel} title="Clonar componentes en matriz (arrastrar el nodo cyan)">
-              <input
-                type="checkbox"
-                checked={matrizActiva}
-                onChange={(e) => setMatrizActiva(e.target.checked)}
-              />
-              <span style={{ color: matrizActiva ? '#00ffff' : '#aaa', fontWeight: 'bold' }}>Matriz</span>
-            </label>
-
-            {matrizActiva && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: '4px', animation: 'fadeIn 0.3s' }}>
-                <input
-                  type="number"
-                  min="1"
-                  max="20"
-                  value={matrizRows}
-                  onChange={(e) => setMatrizRows(Math.max(1, parseInt(e.target.value) || 1))}
-                  style={styles.numInput}
-                  title="Filas"
-                  placeholder="F"
-                />
-                <span style={{ color: '#6b7280', fontSize: '0.8rem' }}>x</span>
-                <input
-                  type="number"
-                  min="1"
-                  max="20"
-                  value={matrizCols}
-                  onChange={(e) => setMatrizCols(Math.max(1, parseInt(e.target.value) || 1))}
-                  style={styles.numInput}
-                  title="Columnas"
-                  placeholder="C"
-                />
+          {/* Popover de Matriz (solo en Modo Mapeo) */}
+          {puedeEditarMapa && (
+            <>
+              <div style={styles.divider} />
+              <div style={{ position: 'relative' }}>
+                <button
+                  type="button"
+                  onClick={() => { setPopoverMatrizAbierto(prev => !prev); setPopoverCapasAbierto(false); }}
+                  style={{
+                    ...styles.imgBtn,
+                    backgroundColor: matrizActiva ? 'rgba(0,255,255,0.16)' : '#1f2937',
+                    borderColor: matrizActiva ? '#00ffff' : '#374151',
+                    color: matrizActiva ? '#00ffff' : '#9ca3af',
+                    fontWeight: matrizActiva ? 'bold' : 'normal'
+                  }}
+                  title="Clonar componentes en matriz (arrastrar el nodo cyan)"
+                >
+                  ⊞ Matriz {matrizActiva ? `(${matrizRows}×${matrizCols})` : ''} ▾
+                </button>
+                {popoverMatrizAbierto && (
+                  <div style={{
+                    position: 'absolute',
+                    top: 'calc(100% + 6px)',
+                    left: 0,
+                    zIndex: 200,
+                    backgroundColor: '#0f172a',
+                    border: '1px solid #334155',
+                    borderRadius: '8px',
+                    padding: '10px 12px',
+                    boxShadow: '0 12px 30px rgba(0,0,0,0.75)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '8px',
+                    minWidth: '190px'
+                  }}>
+                    <label style={styles.checkboxLabel}>
+                      <input type="checkbox" checked={matrizActiva} onChange={(e) => setMatrizActiva(e.target.checked)} />
+                      <span style={{ color: matrizActiva ? '#00ffff' : '#e5e7eb', fontWeight: 'bold' }}>Activar Clonado Matriz</span>
+                    </label>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                      <span style={{ fontSize: '0.68rem', color: '#9ca3af' }}>Filas:</span>
+                      <input type="number" min="1" max="20" value={matrizRows} onChange={(e) => setMatrizRows(Math.max(1, parseInt(e.target.value) || 1))} style={styles.numInput} />
+                      <span style={{ color: '#6b7280', fontSize: '0.75rem' }}>×</span>
+                      <span style={{ fontSize: '0.68rem', color: '#9ca3af' }}>Cols:</span>
+                      <input type="number" min="1" max="20" value={matrizCols} onChange={(e) => setMatrizCols(Math.max(1, parseInt(e.target.value) || 1))} style={styles.numInput} />
+                    </div>
+                  </div>
+                )}
               </div>
-            )}
-          </div>
+            </>
+          )}
         </div>
 
         {/* Indicador de Línea Activa */}
@@ -3475,6 +3945,7 @@ export default function VisorMapeoPCB({
           </div>
         )}
       </div>
+      )}
 
       {/* 3. AREA CENTRAL: LIENZO SVG + PANEL LATERAL */}
       <div style={{ display: 'flex', flex: 1, position: 'relative', minHeight: '500px', overflow: 'hidden' }}>
@@ -3691,16 +4162,64 @@ export default function VisorMapeoPCB({
             </div>
           )}
 
-          {/* HUD de Medición del Multímetro con Verificación de Coincidencia de Dial */}
+          {/* HUD de Medición del Multímetro (Esquina Superior Izquierda · Visible en Diagnóstico y Estudio, oculto en Solo Ver) */}
+          {!esModoVista && (
           <div style={styles.hudContainer}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '6px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
               <div style={{ fontSize: '0.65rem', color: '#9ca3af', fontWeight: 'bold', textTransform: 'uppercase', display: 'flex', alignItems: 'center', gap: '4px' }}>
                 <span style={{ display: 'inline-block', width: '8px', height: '8px', borderRadius: '50%', backgroundColor: ESCALAS_CONFIG.find(e => e.id === activeScale)?.color || '#3b82f6' }} />
-                Escala: {activeScale.toUpperCase()}
+                {activeScale.toUpperCase()}
               </div>
-              <span style={{ fontSize: '0.65rem', fontWeight: 'bold', color: autoHoldActivo ? '#10b981' : '#6b7280' }}>
-                {autoHoldActivo ? '● AUTO-HOLD' : '○ HOLD OFF'}
-              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                {(onConectarUsb || onDesconectarUsb) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (usbConectado) {
+                        onDesconectarUsb && onDesconectarUsb();
+                      } else {
+                        onConectarUsb && onConectarUsb();
+                      }
+                    }}
+                    style={{
+                      pointerEvents: 'auto',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '4px',
+                      padding: '2px 7px',
+                      borderRadius: '5px',
+                      border: usbConectado ? '1px solid #10b981' : '1px solid #4b5563',
+                      backgroundColor: usbConectado ? 'rgba(16, 185, 129, 0.2)' : 'rgba(31, 41, 55, 0.92)',
+                      color: usbConectado ? '#34d399' : '#e5e7eb',
+                      fontSize: '0.62rem',
+                      fontWeight: 'bold',
+                      cursor: 'pointer',
+                      transition: 'all 0.15s'
+                    }}
+                    title={usbConectado ? 'Multímetro USB conectado (Clic para desconectar)' : 'Conectar Multímetro USB (UT61E+) sin salir del Boardview'}
+                  >
+                    <Usb size={11} color={usbConectado ? '#10b981' : '#9ca3af'} />
+                    {usbConectado ? 'USB ON' : 'Conectar'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setAutoHoldActivo(!autoHoldActivo)}
+                  style={{
+                    pointerEvents: 'auto',
+                    background: 'none',
+                    border: 'none',
+                    padding: '1px 3px',
+                    fontSize: '0.63rem',
+                    fontWeight: 'bold',
+                    color: autoHoldActivo ? '#10b981' : '#6b7280',
+                    cursor: 'pointer'
+                  }}
+                  title="Alternar Auto-Hold directamente desde el display"
+                >
+                  {autoHoldActivo ? '● HOLD' : '○ HOLD'}
+                </button>
+              </div>
             </div>
 
             {/* Lectura en vivo principal */}
@@ -3745,6 +4264,7 @@ export default function VisorMapeoPCB({
               </div>
             )}
           </div>
+          )}
 
           {/* Zoom Controls Overlay */}
           <div style={styles.zoomControls}>
@@ -3753,8 +4273,8 @@ export default function VisorMapeoPCB({
             <button onClick={() => fitToView()} style={styles.zoomBtn} title="Ajustar imagen a la vista"><Maximize2 size={15} /></button>
           </div>
 
-          {/* Botón flotante para reabrir el panel de detalles cuando está oculto */}
-          {!sidebarAbierto && (
+          {/* Botón flotante para reabrir el panel de detalles cuando está oculto (solo en Diagnóstico y Estudio) */}
+          {!sidebarAbierto && !esModoVista && (
             <button
               type="button"
               onClick={() => setSidebarAbierto(true)}
@@ -3783,8 +4303,8 @@ export default function VisorMapeoPCB({
             </button>
           )}
 
-          {/* Asistente Inteligente de Reasignación si está en Placa Completa con fotos o componentes */}
-          {sectorPlaca === 'Placa Completa' && sectorActivoInfo.tieneDatos && !bannerReasignarCerrado && (
+          {/* Asistente Inteligente de Reasignación si está en Placa Completa con fotos o componentes (solo en Modo Estudio) */}
+          {puedeEditarMapa && sectorPlaca === 'Placa Completa' && sectorActivoInfo.tieneDatos && !bannerReasignarCerrado && (
             <div style={{
               position: 'absolute',
               top: '16px',
@@ -3948,19 +4468,22 @@ export default function VisorMapeoPCB({
                     tipoDrawing === 'Diodo' ? '🔺 Diodo (D) — Serie (Ánodo/Cátodo)' :
                       tipoDrawing === 'Resistencia' ? '🟣 Resistencia (R) — Serie' :
                         tipoDrawing === 'Pin_FPC' ? '📍 Pin FPC (J) — 1 Solo Pin Rectangular' :
-                          tipoDrawing === 'TestPoint' ? '⭕ Test Point (TP) — 1 Solo Pin Circular' :
-                            tipoDrawing === 'Transistor' ? '🔲 Transistor (Q) — 3 Pines (SOT-23 / 2E)' :
-                              '⚡ Capacitor (C) — Filtro GND'
+                          tipoDrawing === 'Peine_FPC' ? `🔌 Peine FPC (${peineFpcPines} pines · ${peineFpcFilas} fila${peineFpcFilas > 1 ? 's' : ''})` :
+                            tipoDrawing === 'TestPoint' ? '⭕ Test Point (TP) — 1 Solo Pin Circular' :
+                              tipoDrawing === 'Transistor' ? '🔲 Transistor (Q) — 3 Pines (SOT-23 / 2E)' :
+                                '⚡ Capacitor (C) — Filtro GND'
                 }
               </span>
               <span style={{ fontSize: '0.78rem', color: '#e2e8f0' }}>
-                {(tipoDrawing === 'Pin_FPC' || tipoDrawing === 'TestPoint') ? (
-                  drawingStep === 0 ? '👉 Haz un clic o arrastra sobre el pin dorado en la foto para crearlo de inmediato' : '👉 Suelta el mouse para fijar el Pin'
+                {tipoDrawing === 'Peine_FPC' ? (
+                  drawingStep === 0 ? '👉 Arrastra un rectángulo cubriendo el conector FPC en la foto' : '👉 Suelta el mouse para generar todos los pines auto-numerados'
+                ) : (tipoDrawing === 'Pin_FPC' || tipoDrawing === 'TestPoint') ? (
+                  drawingStep === 0 ? `👉 Haz clic o arrastra sobre el punto dorado${dibujoContinuo ? ' (Modo Ráfaga activo)' : ''}` : '👉 Suelta el mouse para fijar el Pin'
                 ) : (
                   <>
-                    {drawingStep === 0 && '👉 Paso 1: Haz clic en el centro del 1er Pad'}
-                    {drawingStep === 1 && '👉 Paso 1: Suelta el botón del mouse para fijar tamaño'}
-                    {drawingStep === 2 && '👉 Paso 2: Haz clic en el siguiente Pad (Shift alinea recto)'}
+                    {drawingStep === 0 && '👉 Paso 1: Arrastra sobre el 1er Pad'}
+                    {drawingStep === 1 && '👉 Paso 1: Suelta para fijar tamaño'}
+                    {drawingStep === 2 && `👉 Paso 2: Clic en el 2do Pad (${isShiftDown ? '🔒 Eje bloqueado' : 'Shift alinea recto'})`}
                   </>
                 )}
               </span>
@@ -4137,6 +4660,14 @@ export default function VisorMapeoPCB({
                 </g>
               )}
 
+              {/* CAPA 3: HILOS VISUALES ESTILO BORNEO (RATSNEST 0-BYTES) */}
+              <BoardviewRatsnest
+                componentesVisibles={componentesVisibles}
+                activeNetName={activeNetName}
+                modoHilos={modoHilos}
+                obtenerCategoriaInfo={obtenerCategoriaInfo}
+              />
+
               {/* RENDERIZADO DE COMPONENTES SMD DE LA CARA ACTIVA */}
               {componentesVisibles.map((comp) => {
                 const isSelected = selectedCompId === comp.id;
@@ -4148,8 +4679,8 @@ export default function VisorMapeoPCB({
                       if (tool === 'select') {
                         e.stopPropagation();
                         setSelectedCompId(comp.id);
-                        setSidebarAbierto(true);
-                        if (puedeEditar) {
+                        if (!esModoVista) setSidebarAbierto(true);
+                        if (puedeEditarMapa && !modoMedicionGuiada && !pinFpcActivoParaVincular) {
                           setIsDraggingComp(true);
                           setDragCompId(comp.id);
                           const coords = getCanvasCoords(e);
@@ -4159,7 +4690,7 @@ export default function VisorMapeoPCB({
                         e.stopPropagation();
                         setTool('select');
                         setSelectedCompId(comp.id);
-                        setSidebarAbierto(true);
+                        if (!esModoVista) setSidebarAbierto(true);
                       }
                     }}
                   >
@@ -4331,12 +4862,12 @@ export default function VisorMapeoPCB({
                               if (tool === 'select') {
                                 setSelectedCompId(comp.id);
                                 setSelectedPadId(pad.id);
-                                setSidebarAbierto(true);
+                                if (!esModoVista) setSidebarAbierto(true);
                               } else if (tool === 'drawSMD' && drawingStep === 0) {
                                 setTool('select');
                                 setSelectedCompId(comp.id);
                                 setSelectedPadId(pad.id);
-                                setSidebarAbierto(true);
+                                if (!esModoVista) setSidebarAbierto(true);
                               }
                             }}
                             onMouseEnter={(e) => actualizarCoordenadasHover(e, comp, pad)}
@@ -4366,8 +4897,8 @@ export default function VisorMapeoPCB({
 
                     {renderTextosInteligentes(comp)}
 
-                    {/* Tirador de Clonación en Matriz (cuando Matriz está activa) */}
-                    {isSelected && matrizActiva && (
+                    {/* Tirador de Clonación en Matriz (cuando Matriz está activa y en Modo Mapeo) */}
+                    {isSelected && matrizActiva && puedeEditarMapa && (
                       <circle
                         className="interactive-handle"
                         cx={comp.x + comp.w}
@@ -4389,7 +4920,7 @@ export default function VisorMapeoPCB({
                     )}
 
                     {/* Tirador de Redimensionamiento Interactivo de Componente / Matriz (Esquina inferior derecha) */}
-                    {isSelected && puedeEditar && (
+                    {isSelected && puedeEditarMapa && (
                       <rect
                         className="interactive-handle comp-resize-handle"
                         x={comp.x + comp.w - 5}
@@ -4707,26 +5238,10 @@ export default function VisorMapeoPCB({
               </div>
             );
           })()}
-
-          {/* Banner Dibujo */}
-          {tool === 'drawSMD' && (
-            <div style={styles.drawingBanner}>
-              {drawingStep === 0 && '⚡ PASO 1: Mantén presionado y arrastra para dibujar el PAD 1'}
-              {drawingStep === 1 && '📏 Ajustando dimensiones del Pad 1...'}
-              {drawingStep === 2 && (
-                <span style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <span>📍 PASO 2: Clic para fijar el PAD 2</span>
-                  <span style={{ background: isShiftDown ? '#10b981' : 'rgba(0,0,0,0.3)', padding: '2px 8px', borderRadius: '12px', fontSize: '0.7rem', display: 'flex', alignItems: 'center', gap: '4px' }}>
-                    <Lock size={12} /> {isShiftDown ? '🔒 Eje Bloqueado (Recto)' : 'Mantén Shift para alinear recto'}
-                  </span>
-                </span>
-              )}
-            </div>
-          )}
         </div>
 
-        {/* SIDEBAR DERECHO: DETALLES, EDICIÓN, TIPO DE LÍNEA Y NET NAMES */}
-        {sidebarAbierto && (
+        {/* SIDEBAR DERECHO: DETALLES, EDICIÓN, TIPO DE LÍNEA Y NET NAMES (Oculto en Modo Solo Ver) */}
+        {sidebarAbierto && !esModoVista && (
           <div style={{
             ...styles.sidebar,
             width: `${sidebarAncho}px`,
@@ -4756,7 +5271,7 @@ export default function VisorMapeoPCB({
                   >
                     ↔ {sidebarAncho}px
                   </button>
-                  {compActivo && (
+                  {compActivo && puedeEditarMapa && (
                     <>
                       <button
                         onClick={() => invertirPinesComponente(compActivo.id)}
@@ -4795,6 +5310,24 @@ export default function VisorMapeoPCB({
                 </div>
               </div>
 
+              {!puedeEditarMapa && (
+                <div style={{
+                  marginBottom: '10px',
+                  padding: '6px 9px',
+                  borderRadius: '6px',
+                  backgroundColor: 'rgba(2, 132, 199, 0.12)',
+                  border: '1px solid rgba(56, 189, 248, 0.3)',
+                  color: '#7dd3fc',
+                  fontSize: '0.68rem',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '6px'
+                }}>
+                  <Lock size={12} style={{ flexShrink: 0 }} />
+                  <span>Plantilla Golden protegida. Solo se editan mediciones de prueba (guardado local).</span>
+                </div>
+              )}
+
               {compActivo && padActivo ? (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
 
@@ -4804,16 +5337,20 @@ export default function VisorMapeoPCB({
                       <input
                         type="text"
                         value={compActivo.nombre}
+                        disabled={!puedeEditarMapa}
                         onChange={(e) => {
+                          if (!puedeEditarMapa) return;
                           renombrarComponente(compActivo.id, e.target.value);
                         }}
-                        onBlur={() => guardarSnapshotHistorial()}
-                        style={{ ...styles.inputDark, width: '120px', fontWeight: 'bold', fontSize: '0.9rem', color: '#00ffff' }}
-                        title="Editar nombre/número del componente (actualiza automáticamente sus pines P1 y P2)"
+                        onBlur={() => { if (puedeEditarMapa) guardarSnapshotHistorial(); }}
+                        style={{ ...styles.inputDark, width: '120px', fontWeight: 'bold', fontSize: '0.9rem', color: '#00ffff', opacity: puedeEditarMapa ? 1 : 0.7 }}
+                        title={puedeEditarMapa ? "Editar nombre/número del componente (actualiza automáticamente sus pines P1 y P2)" : "Cambiar a Modo 1. Placa Buena para renombrar"}
                       />
                       <select
                         value={compActivo.tipo}
+                        disabled={!puedeEditarMapa}
                         onChange={(e) => {
+                          if (!puedeEditarMapa) return;
                           const nuevoTipo = e.target.value;
                           const antiguoTipo = compActivo.tipo;
                           const antiguoPrefix = TIPO_ABREVIATURAS[antiguoTipo] || 'C';
@@ -4909,6 +5446,9 @@ export default function VisorMapeoPCB({
                       </select>
                     </div>
 
+                    {/* Controles estructurales de componente (Cara, Circuito y Eliminar: solo en Modo Estudio) */}
+                    {puedeEditarMapa && (
+                      <>
                     {/* Selector de Cara para el Componente Activo */}
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '8px', paddingTop: '8px', borderTop: '1px solid #1f2937' }}>
                       <span style={{ fontSize: '0.7rem', color: '#9ca3af', fontWeight: 'bold' }}>Cara en "{sectorPlaca}":</span>
@@ -5044,13 +5584,13 @@ export default function VisorMapeoPCB({
                       </div>
                     )}
 
-                    {puedeEditar && (
-                      <button
-                        onClick={() => borrarComponente(compActivo.id)}
-                        style={{ ...styles.btn, backgroundColor: 'rgba(239, 68, 68, 0.15)', color: '#f87171', border: '1px solid rgba(239, 68, 68, 0.3)', marginTop: '8px', width: '100%', justifyContent: 'center' }}
-                      >
-                        <Trash2 size={13} /> Eliminar Componente
-                      </button>
+                    <button
+                      onClick={() => borrarComponente(compActivo.id)}
+                      style={{ ...styles.btn, backgroundColor: 'rgba(239, 68, 68, 0.15)', color: '#f87171', border: '1px solid rgba(239, 68, 68, 0.3)', marginTop: '8px', width: '100%', justifyContent: 'center' }}
+                    >
+                      <Trash2 size={13} /> Eliminar Componente
+                    </button>
+                      </>
                     )}
                   </div>
 
@@ -5092,7 +5632,7 @@ export default function VisorMapeoPCB({
                           );
                         })}
 
-                        {puedeEditar && (
+                        {puedeEditarMapa && (
                           <>
                             <button
                               type="button"
@@ -5138,6 +5678,9 @@ export default function VisorMapeoPCB({
                       </div>
                     </div>
 
+                    {/* Categoría y Net Name: Editables en Modo Estudio, lectura limpia en Modo Diagnóstico */}
+                    {puedeEditarMapa ? (
+                      <>
                     {/* Selector Avanzado de Tipo de Línea */}
                     <div style={styles.formGroup}>
                       <label style={styles.label}>Tipo de Línea (Categoría)</label>
@@ -5180,18 +5723,24 @@ export default function VisorMapeoPCB({
                           type="text"
                           list="netname-sugerencias-main"
                           value={padActivo.netName}
-                          onChange={(e) => actualizarPropiedadPad(padActivo.id, 'netName', e.target.value)}
+                          disabled={!puedeEditarMapa}
+                          onChange={(e) => {
+                            if (!puedeEditarMapa) return;
+                            actualizarPropiedadPad(padActivo.id, 'netName', e.target.value);
+                          }}
                           placeholder="Ej: PP_VDD_MAIN"
-                          style={{ ...styles.inputDark, flex: 1, color: '#00ffff', fontWeight: 'bold' }}
+                          style={{ ...styles.inputDark, flex: 1, color: '#00ffff', fontWeight: 'bold', opacity: puedeEditarMapa ? 1 : 0.7 }}
                         />
-                        <button
-                          type="button"
-                          onClick={() => agregarNetNamePersonalizado(padActivo.netName, padActivo.categoria || deducirCategoriaDeNet(padActivo.netName))}
-                          style={{ ...styles.btn, backgroundColor: '#374151', color: '#00ffff', padding: '4px 8px', fontSize: '0.7rem' }}
-                          title="Guardar este nombre en la lista de sugerencias de Net Names"
-                        >
-                          + Guardar Net
-                        </button>
+                        {puedeEditarMapa && (
+                          <button
+                            type="button"
+                            onClick={() => agregarNetNamePersonalizado(padActivo.netName, padActivo.categoria || deducirCategoriaDeNet(padActivo.netName))}
+                            style={{ ...styles.btn, backgroundColor: '#374151', color: '#00ffff', padding: '4px 8px', fontSize: '0.7rem' }}
+                            title="Guardar este nombre en la lista de sugerencias de Net Names"
+                          >
+                            + Guardar Net
+                          </button>
+                        )}
                       </div>
 
                       <datalist id="netname-sugerencias-main">
@@ -5328,6 +5877,39 @@ export default function VisorMapeoPCB({
                         </div>
                       )}
                     </div>
+                      </>
+                    ) : (
+                      <div style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        padding: '7px 10px',
+                        backgroundColor: '#0c0f18',
+                        borderRadius: '6px',
+                        border: '1px solid #1f2937'
+                      }}>
+                        <div>
+                          <div style={{ fontSize: '0.62rem', color: '#9ca3af' }}>Pista / Señal (Net):</div>
+                          <strong style={{ fontSize: '0.82rem', color: '#00ffff' }}>{padActivo.netName || 'Sin Net'}</strong>
+                        </div>
+                        {(() => {
+                          const catInfo = obtenerCategoriaInfo(padActivo.netName || padActivo.tipo, padActivo);
+                          return (
+                            <span style={{
+                              fontSize: '0.64rem',
+                              padding: '2px 7px',
+                              borderRadius: '5px',
+                              backgroundColor: `${catInfo.color}22`,
+                              border: `1px solid ${catInfo.color}66`,
+                              color: catInfo.color,
+                              fontWeight: 'bold'
+                            }}>
+                              {catInfo.label}
+                            </span>
+                          );
+                        })()}
+                      </div>
+                    )}
 
                     <div style={styles.divider} />
 
@@ -5480,12 +6062,14 @@ export default function VisorMapeoPCB({
                                 <input
                                   type="text"
                                   placeholder="---"
+                                  disabled={!puedeEditarMapa}
                                   value={valSano !== undefined && valSano !== '---' ? valSano : ''}
                                   onFocus={(e) => {
                                     valorInicialSanoRef.current = e.target.value || '';
                                     snapshotTomadoSanoRef.current = false;
                                   }}
                                   onChange={(e) => {
+                                    if (!puedeEditarMapa) return;
                                     if (!snapshotTomadoSanoRef.current) {
                                       guardarSnapshotHistorial();
                                       snapshotTomadoSanoRef.current = true;
@@ -5493,6 +6077,7 @@ export default function VisorMapeoPCB({
                                     actualizarPropiedadPad(padActivo.id, propSanoActivo, e.target.value);
                                   }}
                                   onBlur={(e) => {
+                                    if (!puedeEditarMapa) return;
                                     const norm = normalizarValorMedicion(e.target.value);
                                     if (norm !== e.target.value) {
                                       actualizarPropiedadPad(padActivo.id, propSanoActivo, norm);
@@ -5510,8 +6095,11 @@ export default function VisorMapeoPCB({
                                     fontWeight: 'bold',
                                     fontSize: '0.95rem',
                                     textAlign: 'center',
-                                    outline: 'none'
+                                    outline: 'none',
+                                    opacity: puedeEditarMapa ? 1 : 0.65,
+                                    cursor: puedeEditarMapa ? 'text' : 'not-allowed'
                                   }}
+                                  title={puedeEditarMapa ? 'Valor de referencia de placa sana' : 'Protegido en Modo Diagnóstico'}
                                 />
                               </div>
 

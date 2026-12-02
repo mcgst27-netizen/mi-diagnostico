@@ -1531,6 +1531,8 @@ export default function AppDiagnostico() {
   const [icActivo, setIcActivo] = useState(null);
   const [modalIcAbierto, setModalIcAbierto] = useState(false);
   const [modalBoardviewAbierto, setModalBoardviewAbierto] = useState(false);
+  const [modoInicialBoardview, setModoInicialBoardview] = useState('vista'); // 'vista' | 'diagnostico' | 'mapeo'
+  const [sectorInicialBoardviewOverride, setSectorInicialBoardviewOverride] = useState(null);
   const [formNuevoIc, setFormNuevoIc] = useState({ nombre: '', filas: 5, columnas: 5, esquinaGuia: 'top-left' });
   const [padActivoIc, setPadActivoIc] = useState('A1');
   const [modoIc, setModoIc] = useState('crear');
@@ -2209,6 +2211,28 @@ export default function AppDiagnostico() {
     if (!mod) return mod;
     try {
       const copia = JSON.parse(JSON.stringify(mod));
+      const limpiarPadsBoardview = (listaComps) => {
+        if (!Array.isArray(listaComps)) return listaComps;
+        return listaComps.map(comp => {
+          if (!comp || !Array.isArray(comp.pads)) return comp;
+          return {
+            ...comp,
+            pads: comp.pads.map(p => {
+              if (!p) return p;
+              const esGnd = p.tipo === 'GND' || (typeof p.netName === 'string' && p.netName.trim().toUpperCase() === 'GND');
+              return {
+                ...p,
+                valorActualDiodo: esGnd ? '0.000' : '---',
+                valorActualVoltio: esGnd ? '0.000' : '---',
+                valorActualUa: esGnd ? '0' : '---',
+                valorActualOhmio: esGnd ? '0' : '---',
+                ...(p.valorActualAmperio !== undefined ? { valorActualAmperio: esGnd ? '0' : '---' } : {})
+              };
+            })
+          };
+        });
+      };
+
       if (copia.fpcs) {
         copia.fpcs = copia.fpcs.map(f => ({
           ...f,
@@ -2223,6 +2247,41 @@ export default function AppDiagnostico() {
           }))
         }));
       }
+
+      if (copia.fpcBateria && Array.isArray(copia.fpcBateria.pines)) {
+        copia.fpcBateria = {
+          ...copia.fpcBateria,
+          pines: copia.fpcBateria.pines.map(p => ({
+            ...p,
+            valorActual: '---',
+            valorActualDiodo: '---',
+            valorActualUa: '---',
+            valorActualVoltio: '---',
+            valorActualOhmio: '---',
+            valorActualAmperio: '---'
+          }))
+        };
+      }
+
+      if (Array.isArray(copia.boardviewComponentes)) {
+        copia.boardviewComponentes = limpiarPadsBoardview(copia.boardviewComponentes);
+      }
+
+      if (copia.boardviewSectores && typeof copia.boardviewSectores === 'object') {
+        const sectoresLimpios = {};
+        for (const [k, sec] of Object.entries(copia.boardviewSectores)) {
+          if (sec && typeof sec === 'object') {
+            sectoresLimpios[k] = {
+              ...sec,
+              componentes: limpiarPadsBoardview(sec.componentes)
+            };
+          } else {
+            sectoresLimpios[k] = sec;
+          }
+        }
+        copia.boardviewSectores = sectoresLimpios;
+      }
+
       return copia;
     } catch (e) {
       return mod;
@@ -2251,20 +2310,30 @@ export default function AppDiagnostico() {
 
       await setDoc(doc(db, "hardware_db", targetModelo.id), modeloSanitizado);
 
+      // Rehidratar para estado en memoria y actualizar caché local sin re-descargar toda la colección (ahorro de lecturas Firestore)
+      const modeloRehidratado = { ...rehidratarImagenesModelo(modeloSanitizado), id: targetModelo.id };
+      setModelosLibreria(prev => {
+        const existe = prev.some(m => m.id === targetModelo.id);
+        return existe
+          ? prev.map(m => (m.id === targetModelo.id ? modeloRehidratado : m))
+          : [...prev, modeloRehidratado];
+      });
+
       // Sincronizar estado local si se migraron imágenes base64 a Storage
       if (modeloMigrado !== targetModelo) {
-        setModeloActivo(modeloMigrado);
+        setModeloActivo(prev => (prev && prev.id === targetModelo.id ? { ...prev, ...modeloRehidratado } : prev));
       }
 
       if (!silencio) {
         alert("¡Placa guardada en la nube de Marshall Cell!");
       }
       setCambiosPendientesDocktest(false);
-      await cargarLibreriaDB();
       return true;
     } catch (error) {
       console.error("Error al guardar la placa en Firestore:", error);
-      alert("❌ Error al guardar en la nube: " + (error.message || error));
+      if (!silencio) {
+        alert("❌ Error al guardar en la nube: " + (error.message || error));
+      }
       throw error;
     }
   };
@@ -2275,9 +2344,10 @@ export default function AppDiagnostico() {
     try {
       const modeloSanitizado = sanitizarObjetoParaFirestore(modeloActivo);
       await setDoc(doc(db, "hardware_db", modeloActivo.id), modeloSanitizado);
+      const modeloRehidratado = { ...rehidratarImagenesModelo(modeloSanitizado), id: modeloActivo.id };
+      setModelosLibreria(prev => prev.map(m => (m.id === modeloActivo.id ? modeloRehidratado : m)));
       alert("¡Docktest guardado en la nube de Marshall Cell!");
       setCambiosPendientesDocktest(false);
-      await cargarLibreriaDB();
     } catch (error) {
       console.error("Error al guardar Docktest:", error);
       alert("❌ Error al guardar Docktest en la nube: " + (error.message || error));
@@ -2531,10 +2601,10 @@ export default function AppDiagnostico() {
       await guardarModeloActualDB(modeloActualizado, true);
       const compsA = nuevosComp.filter(c => (c.cara || 'A') === 'A').length;
       const compsB = nuevosComp.filter(c => c.cara === 'B').length;
-      alert(`¡Boardview guardado exitosamente en Marshall Cell!\n📍 Sector: ${nuevoSector}\n🅰️ Cara A: ${compsA} componentes | 🅱️ Cara B: ${compsB} componentes`);
+      return { ok: true, sector: nuevoSector, compsA, compsB };
     } catch (err) {
       console.error("Error al guardar Boardview en Firestore:", err);
-      alert(`⚠️ No se pudo completar la sincronización con la nube: ${err?.message || err}\n\nLos cambios quedaron respaldados localmente en este navegador.`);
+      return { ok: false, error: err?.message || String(err) };
     } finally {
       setGuardandoBoardview(false);
     }
@@ -2543,13 +2613,14 @@ export default function AppDiagnostico() {
   const boardviewDataParaAutoSave = useMemo(() => {
     if (!modeloActivo) return null;
     return {
+      sectores: modeloActivo.boardviewSectores || null,
       componentes: modeloActivo.boardviewComponentes || [],
       imagenPlacaCaraA: modeloActivo.boardviewImagenPlacaCaraA || modeloActivo.boardviewImagenPlaca || '',
       imagenPlacaCaraB: modeloActivo.boardviewImagenPlacaCaraB || '',
       imagenEsquema: modeloActivo.boardviewImagenEsquema || '',
       sector: modeloActivo.boardviewSector || 'Placa Completa'
     };
-  }, [modeloActivo?.id, modeloActivo?.boardviewComponentes, modeloActivo?.boardviewImagenPlacaCaraA, modeloActivo?.boardviewImagenPlacaCaraB, modeloActivo?.boardviewImagenPlaca, modeloActivo?.boardviewImagenEsquema, modeloActivo?.boardviewSector]);
+  }, [modeloActivo?.id, modeloActivo?.boardviewSectores, modeloActivo?.boardviewComponentes, modeloActivo?.boardviewImagenPlacaCaraA, modeloActivo?.boardviewImagenPlacaCaraB, modeloActivo?.boardviewImagenPlaca, modeloActivo?.boardviewImagenEsquema, modeloActivo?.boardviewSector]);
 
   const {
     cambiosPendientes: cambiosPendientesBoardview,
@@ -2566,7 +2637,9 @@ export default function AppDiagnostico() {
   const abrirLibreria = () => {
     setLibreriaVisible(true);
     setBusquedaHardwareDb('');
-    cargarLibreriaDB();
+    if (modelosLibreria.length === 0) {
+      cargarLibreriaDB();
+    }
     setNivelDb('marcas');
     setMarcaDbSeleccionada(null);
   };
@@ -3385,7 +3458,8 @@ export default function AppDiagnostico() {
                       {/* Rejilla compacta de modelos: ~1/4 del tamaño anterior */}
                       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))', gap: '10px' }}>
                         {modelosFiltrados.map(mod => {
-                          const tieneBoardview = !!(mod.boardviewComponentes?.length || mod.boardviewImagenPlaca || mod.imgPlaca);
+                          const tieneSectoresBv = !!(mod.boardviewSectores && Object.values(mod.boardviewSectores).some(s => s && ((s.componentes && s.componentes.length > 0) || s.imagenCaraA || s.imagenCaraB)));
+                          const tieneBoardview = !!(mod.boardviewComponentes?.length || tieneSectoresBv || mod.boardviewImagenPlaca || mod.imgPlaca);
                           const tieneFpc = !!(mod.fpcs?.length);
                           const tieneBateria = !!(mod.fpcBateria?.pines?.length);
                           const tieneIc = !!(mod.ics?.length);
@@ -3719,7 +3793,7 @@ export default function AppDiagnostico() {
                         <button onClick={() => cambiarSeccionLibreria('fpc_bateria')} style={{ padding: '10px 15px', borderRadius: '8px', border: 'none', background: seccionLibreria === 'fpc_bateria' ? '#f59e0b' : '#1f2937', color: 'white', fontWeight: 'bold', cursor: 'pointer', flex: 1 }}>FPC Batería</button>
                         <button onClick={() => cambiarSeccionLibreria('ic')} style={{ padding: '10px 15px', borderRadius: '8px', border: 'none', background: seccionLibreria === 'ic' ? '#ec4899' : '#1f2937', color: 'white', fontWeight: 'bold', cursor: 'pointer', flex: 1 }}>Planos IC / BGA</button>
                         <button onClick={() => cambiarSeccionLibreria('rffe')} style={{ padding: '10px 15px', borderRadius: '8px', border: 'none', background: seccionLibreria === 'rffe' ? '#10b981' : '#1f2937', color: 'white', fontWeight: 'bold', cursor: 'pointer', flex: 1 }}>Módulo RFFE</button>
-                        <button onClick={() => { cambiarSeccionLibreria('boardview'); setModalBoardviewAbierto(true); }} style={{ padding: '10px 15px', borderRadius: '8px', border: 'none', background: seccionLibreria === 'boardview' ? '#00ffff' : '#1f2937', color: seccionLibreria === 'boardview' ? 'black' : 'white', fontWeight: 'bold', cursor: 'pointer', flex: 1 }}>Boardview PCB</button>
+                        <button onClick={() => cambiarSeccionLibreria('boardview')} style={{ padding: '10px 15px', borderRadius: '8px', border: 'none', background: seccionLibreria === 'boardview' ? '#00ffff' : '#1f2937', color: seccionLibreria === 'boardview' ? 'black' : 'white', fontWeight: 'bold', cursor: 'pointer', flex: 1 }}>Boardview PCB</button>
                       </div>
 
                     {seccionLibreria === 'docktest' && (
@@ -4236,20 +4310,169 @@ export default function AppDiagnostico() {
                       </div>
                     )}
 
-                    {seccionLibreria === 'boardview' && (
-                      <div style={{ padding: '20px', textAlign: 'center', color: '#6b7280' }}>
-                        <div style={{ background: '#0a0d16', border: '1.5px dashed #00ffff', borderRadius: '15px', padding: '40px 20px', maxWidth: '600px', margin: '20px auto' }}>
-                          <Map size={44} color="#00ffff" style={{ opacity: 0.7, marginBottom: '12px' }} />
-                          <h3 style={{ color: '#fff', margin: '0 0 6px 0' }}>BOARDVIEW PRO</h3>
-                          <p style={{ color: '#9ca3af', fontSize: '0.85rem', margin: '0 auto 20px auto', maxWidth: '440px', lineHeight: '1.5' }}>
-                            Mapa interactivo de la placa base para calcado y trazado de componentes SMD sobre la imagen de referencia (zoom, paneo y dibujo incluidos).
-                          </p>
-                          <button onClick={() => setModalBoardviewAbierto(true)} style={{ padding: '12px 22px', borderRadius: '10px', border: 'none', background: '#00ffff', color: 'black', fontWeight: 'bold', cursor: 'pointer', fontSize: '0.9rem', display: 'inline-flex', alignItems: 'center', gap: '8px', boxShadow: '0 0 15px rgba(0,255,255,0.3)' }}>
-                            <Maximize2 size={16} /> Abrir en Pantalla Completa
-                          </button>
+                    {seccionLibreria === 'boardview' && (() => {
+                      const sectoresMap = (modeloActivo?.boardviewSectores && typeof modeloActivo.boardviewSectores === 'object' && Object.keys(modeloActivo.boardviewSectores).length > 0)
+                        ? modeloActivo.boardviewSectores
+                        : {
+                            [modeloActivo?.boardviewSector || 'Placa Completa']: {
+                              nombre: modeloActivo?.boardviewSector || 'Placa Completa',
+                              imagenCaraA: modeloActivo?.boardviewImagenPlacaCaraA || modeloActivo?.boardviewImagenPlaca || modeloActivo?.imgPlaca || '',
+                              imagenCaraB: modeloActivo?.boardviewImagenPlacaCaraB || '',
+                              componentes: Array.isArray(modeloActivo?.boardviewComponentes) ? modeloActivo.boardviewComponentes : []
+                            }
+                          };
+
+                      const listaSectores = Object.entries(sectoresMap).map(([key, sec]) => {
+                        const comps = Array.isArray(sec?.componentes) ? sec.componentes : [];
+                        const compsA = comps.filter(c => (c.cara || 'A') === 'A').length;
+                        const compsB = comps.filter(c => c.cara === 'B').length;
+                        const hasFoto = Boolean(sec?.imagenCaraA || sec?.imagenCaraB);
+                        return { nombre: key, total: comps.length, compsA, compsB, hasFoto };
+                      });
+
+                      const sectorElegido = sectorInicialBoardviewOverride || modeloActivo?.boardviewSector || listaSectores[0]?.nombre || 'Placa Completa';
+                      const hayMapeo = listaSectores.some(s => s.total > 0 || s.hasFoto);
+
+                      const abrirEnModo = (modo) => {
+                        setModoInicialBoardview(modo);
+                        setSectorInicialBoardviewOverride(sectorElegido);
+                        setModalBoardviewAbierto(true);
+                      };
+
+                      return (
+                        <div style={{ padding: '14px', maxWidth: '780px', margin: '10px auto' }}>
+                          <div style={{ background: '#0a0d16', border: '1.5px solid #1f2937', borderRadius: '16px', padding: '24px 22px', boxShadow: '0 12px 35px rgba(0,0,0,0.5)' }}>
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px', marginBottom: '18px', borderBottom: '1px solid #1f2937', paddingBottom: '14px' }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                                <div style={{ width: '42px', height: '42px', borderRadius: '10px', background: 'rgba(0,255,255,0.1)', border: '1px solid rgba(0,255,255,0.35)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                                  <Map size={22} color="#00ffff" />
+                                </div>
+                                <div>
+                                  <h3 style={{ color: '#fff', margin: 0, fontSize: '1.05rem', letterSpacing: '0.02em' }}>BOARDVIEW PRO · {`${modeloActivo?.marca || ''} ${modeloActivo?.nombre || ''}`.trim()}</h3>
+                                  <p style={{ color: '#9ca3af', fontSize: '0.78rem', margin: '3px 0 0 0' }}>
+                                    Elige un sector y cómo deseas ingresar: vista limpia estilo Borneo, medición en mesa o estudio de edición.
+                                  </p>
+                                </div>
+                              </div>
+                              {!hayMapeo && (
+                                <span style={{ fontSize: '0.72rem', padding: '4px 10px', borderRadius: '6px', background: 'rgba(245,158,11,0.15)', border: '1px solid rgba(245,158,11,0.4)', color: '#fbbf24', fontWeight: 'bold' }}>
+                                  ⚪ Aún sin componentes mapeados
+                                </span>
+                              )}
+                            </div>
+
+                            {/* Selector rápido de sectores del modelo */}
+                            <div style={{ marginBottom: '20px' }}>
+                              <div style={{ fontSize: '0.72rem', color: '#9ca3af', fontWeight: 'bold', textTransform: 'uppercase', marginBottom: '8px', letterSpacing: '0.04em' }}>
+                                📍 Sectores disponibles ({listaSectores.length})
+                              </div>
+                              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(210px, 1fr))', gap: '8px' }}>
+                                {listaSectores.map(sec => {
+                                  const activo = sectorElegido === sec.nombre;
+                                  return (
+                                    <button
+                                      key={sec.nombre}
+                                      type="button"
+                                      onClick={() => setSectorInicialBoardviewOverride(sec.nombre)}
+                                      style={{
+                                        textAlign: 'left',
+                                        padding: '10px 12px',
+                                        borderRadius: '10px',
+                                        border: activo ? '1.5px solid #00ffff' : '1px solid #374151',
+                                        background: activo ? 'rgba(0, 255, 255, 0.1)' : '#111827',
+                                        color: '#f3f4f6',
+                                        cursor: 'pointer',
+                                        transition: 'all 0.15s'
+                                      }}
+                                    >
+                                      <div style={{ fontSize: '0.82rem', fontWeight: 'bold', color: activo ? '#00ffff' : '#ffffff', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                        <span>{sec.nombre}</span>
+                                        {sec.hasFoto && <span title="Tiene foto cargada">📷</span>}
+                                      </div>
+                                      <div style={{ fontSize: '0.7rem', color: '#9ca3af', marginTop: '4px' }}>
+                                        Cara A: <strong style={{ color: '#60a5fa' }}>{sec.compsA}</strong> · Cara B: <strong style={{ color: '#c084fc' }}>{sec.compsB}</strong>
+                                      </div>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+
+                            {/* 3 Botones claros de acceso */}
+                            <div style={{ display: 'grid', gridTemplateColumns: puedeEditarHardware ? 'repeat(3, 1fr)' : 'repeat(2, 1fr)', gap: '12px' }}>
+                              <button
+                                type="button"
+                                onClick={() => abrirEnModo('vista')}
+                                style={{
+                                  padding: '14px 12px',
+                                  borderRadius: '12px',
+                                  border: '1.5px solid #00ffff',
+                                  background: 'linear-gradient(135deg, rgba(6,182,212,0.22), rgba(14,116,144,0.35))',
+                                  color: '#ffffff',
+                                  cursor: 'pointer',
+                                  textAlign: 'left',
+                                  display: 'flex',
+                                  flexDirection: 'column',
+                                  gap: '5px',
+                                  boxShadow: '0 0 18px rgba(0,255,255,0.16)'
+                                }}
+                              >
+                                <span style={{ fontSize: '0.92rem', fontWeight: 'bold', color: '#00ffff' }}>👁️ Solo Ver / Consultar</span>
+                                <span style={{ fontSize: '0.72rem', color: '#cbd5e1', lineHeight: 1.35 }}>
+                                  Pantalla limpia al 100% estilo Borneo, sin paneles ni menús de edición.
+                                </span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => abrirEnModo('diagnostico')}
+                                style={{
+                                  padding: '14px 12px',
+                                  borderRadius: '12px',
+                                  border: '1.5px solid #3b82f6',
+                                  background: 'linear-gradient(135deg, rgba(37,99,235,0.22), rgba(29,78,216,0.35))',
+                                  color: '#ffffff',
+                                  cursor: 'pointer',
+                                  textAlign: 'left',
+                                  display: 'flex',
+                                  flexDirection: 'column',
+                                  gap: '5px'
+                                }}
+                              >
+                                <span style={{ fontSize: '0.92rem', fontWeight: 'bold', color: '#60a5fa' }}>🩺 Modo Diagnóstico</span>
+                                <span style={{ fontSize: '0.72rem', color: '#cbd5e1', lineHeight: 1.35 }}>
+                                  Medir placa de cliente con multímetro USB y comparar contra Placa Buena.
+                                </span>
+                              </button>
+
+                              {puedeEditarHardware && (
+                                <button
+                                  type="button"
+                                  onClick={() => abrirEnModo('mapeo')}
+                                  style={{
+                                    padding: '14px 12px',
+                                    borderRadius: '12px',
+                                    border: '1.5px solid #10b981',
+                                    background: 'linear-gradient(135deg, rgba(16,185,129,0.2), rgba(5,150,105,0.35))',
+                                    color: '#ffffff',
+                                    cursor: 'pointer',
+                                    textAlign: 'left',
+                                    display: 'flex',
+                                    flexDirection: 'column',
+                                    gap: '5px'
+                                  }}
+                                >
+                                  <span style={{ fontSize: '0.92rem', fontWeight: 'bold', color: '#34d399' }}>🛠️ Estudio de Edición</span>
+                                  <span style={{ fontSize: '0.72rem', color: '#cbd5e1', lineHeight: 1.35 }}>
+                                    Subir fotos, dibujar SMD / Peine FPC, vincular pines y guardar en nube.
+                                  </span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
                         </div>
-                      </div>
-                    )}
+                      );
+                    })()}
                   </div>
                   </>
                 )}
@@ -4780,15 +5003,22 @@ export default function AppDiagnostico() {
                 nombreModelo={`${modeloActivo.marca || ''} ${modeloActivo.nombre || ''}`.trim()}
                 modeloId={modeloActivo.id}
                 puedeEditar={puedeEditarHardware}
-                onCerrar={() => setModalBoardviewAbierto(false)}
+                modoInicial={modoInicialBoardview}
+                onCerrar={() => {
+                  setModalBoardviewAbierto(false);
+                  setSectorInicialBoardviewOverride(null);
+                }}
                 sectoresIniciales={modeloActivo.boardviewSectores || null}
                 componentesIniciales={modeloActivo.boardviewComponentes || []}
                 imagenPlacaInicial={modeloActivo.boardviewImagenPlacaCaraA || modeloActivo.boardviewImagenPlaca || modeloActivo.imgPlaca}
                 imagenPlacaCaraBInicial={modeloActivo.boardviewImagenPlacaCaraB || ''}
-                sectorInicial={modeloActivo.boardviewSector || 'Placa Completa'}
+                sectorInicial={sectorInicialBoardviewOverride || modeloActivo.boardviewSector || 'Placa Completa'}
                 imagenEsquemaInicial={modeloActivo.boardviewImagenEsquema || modeloActivo.imgEsquema}
                 fpcs={modeloActivo?.fpcs || []}
                 fpcBateria={modeloActivo?.fpcBateria || null}
+                usbConectado={usbConectado}
+                onConectarUsb={conectarMultimetroUSB}
+                onDesconectarUsb={desconectarMultimetroUSB}
                 onCambios={(payload) => {
                   if (payload && typeof payload === 'object') {
                     setModeloActivo(prev => ({
